@@ -2037,13 +2037,20 @@
     );
   }
 
+  function hzieeIsSelectionAppUrl(href) {
+    const urlStr = String(href || "");
+    return /\/selection\/student\/(?:selected|course-selection\/(?:pe|public|major))(?:[?#].*)?$/.test(
+      urlStr,
+    );
+  }
+
   function hzieeDetectAdapterMode() {
     try {
       const href =
         typeof location !== "undefined" && location && location.href
           ? location.href
           : "";
-      if (hzieeIsSupportedUrl(href)) {
+      if (hzieeIsSelectionAppUrl(href)) {
         return "hziee";
       }
       if (typeof document !== "undefined" && document && typeof document.querySelector === "function") {
@@ -2279,45 +2286,163 @@
     return imageDataUrl;
   }
 
+  function hzieeGetGmRequest() {
+    if (typeof GM_xmlhttpRequest === "function") return GM_xmlhttpRequest;
+    if (typeof GM === "object" && GM && typeof GM.xmlHttpRequest === "function") {
+      return GM.xmlHttpRequest.bind(GM);
+    }
+    return null;
+  }
+
+  function hzieeGmPostJson(gmRequest, url, headers, body, timeoutMs, outerSignal) {
+    return new Promise((resolve, reject) => {
+      hzieeThrowIfAborted(outerSignal);
+      let settled = false;
+      let handle = null;
+      const cleanup = () => {
+        if (outerSignal && typeof outerSignal.removeEventListener === "function") {
+          outerSignal.removeEventListener("abort", onOuterAbort);
+        }
+      };
+      const finish = (fn, val) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        fn(val);
+      };
+      const onOuterAbort = () => {
+        try {
+          if (handle && typeof handle.abort === "function") handle.abort();
+        } catch (e) {}
+        finish(
+          reject,
+          outerSignal.reason || new Error("已停止自动操作，请在当前页面手动选课"),
+        );
+      };
+      if (outerSignal && typeof outerSignal.addEventListener === "function") {
+        outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+      }
+      try {
+        handle = gmRequest({
+          method: "POST",
+          url,
+          headers,
+          data: body,
+          timeout: timeoutMs,
+          onload: (res) => {
+            const status = Number(res && res.status) || 0;
+            const textVal =
+              res && typeof res.responseText === "string" ? res.responseText : "";
+            finish(resolve, {
+              ok: status >= 200 && status < 300,
+              status,
+              text: async () => textVal,
+            });
+          },
+          ontimeout: () => {
+            finish(
+              reject,
+              hzieeCaptchaError("连接 DeepSeek 超时：请检查网络后重试", "timeout", true),
+            );
+          },
+          onerror: (err) => {
+            const msg =
+              err && typeof err.error === "string"
+                ? err.error
+                : err && err.message
+                  ? err.message
+                  : "网络请求失败";
+            finish(
+              reject,
+              hzieeCaptchaError("连接 DeepSeek 失败：" + msg, "network", true),
+            );
+          },
+          onabort: () => {
+            if (outerSignal && outerSignal.aborted) {
+              finish(
+                reject,
+                outerSignal.reason || new Error("已停止自动操作，请在当前页面手动选课"),
+              );
+            } else {
+              finish(
+                reject,
+                hzieeCaptchaError("连接 DeepSeek 超时：请检查网络后重试", "timeout", true),
+              );
+            }
+          },
+        });
+      } catch (error) {
+        finish(
+          reject,
+          hzieeCaptchaError(
+            "连接 DeepSeek 失败：" + (error && error.message ? error.message : error),
+            "network",
+            true,
+          ),
+        );
+      }
+    });
+  }
+
   async function hzieeRequestCaptchaCode(
     { apiKey, model, endpoint },
     image,
     retryAttempt,
     outerSignal,
   ) {
-    if (typeof fetch !== "function") {
+    const gmRequest = hzieeGetGmRequest();
+    if (!gmRequest && typeof fetch !== "function") {
       throw hzieeCaptchaError("当前环境不支持 fetch 请求", "network", false);
     }
     hzieeThrowIfAborted(outerSignal);
+    const targetUrl = endpoint || HZIEE_DEEPSEEK_ENDPOINT;
+    const reqHeaders = {
+      "Content-Type": "application/json",
+      Authorization: "Bearer " + apiKey,
+    };
+    const reqBody = JSON.stringify(
+      hzieeBuildDeepSeekPayload(model, image, retryAttempt),
+    );
     const controller =
-      typeof AbortController === "function" ? new AbortController() : null;
+      !gmRequest && typeof AbortController === "function"
+        ? new AbortController()
+        : null;
     let timedOut = false;
     const onOuterAbort = () => {
       if (controller) controller.abort(outerSignal.reason);
     };
-    if (outerSignal && typeof outerSignal.addEventListener === "function") {
+    if (controller && outerSignal && typeof outerSignal.addEventListener === "function") {
       outerSignal.addEventListener("abort", onOuterAbort, { once: true });
     }
-    const timer = setTimeout(() => {
-      timedOut = true;
-      if (controller) controller.abort();
-    }, hzieeTimings.captchaTimeoutMs);
+    const timer = controller
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, hzieeTimings.captchaTimeoutMs)
+      : null;
     try {
       let response;
       try {
-        response = await fetch(endpoint || HZIEE_DEEPSEEK_ENDPOINT, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: "Bearer " + apiKey,
-          },
-          body: JSON.stringify(
-            hzieeBuildDeepSeekPayload(model, image, retryAttempt),
-          ),
-          signal: controller ? controller.signal : undefined,
-        });
+        if (gmRequest) {
+          response = await hzieeGmPostJson(
+            gmRequest,
+            targetUrl,
+            reqHeaders,
+            reqBody,
+            hzieeTimings.captchaTimeoutMs,
+            outerSignal,
+          );
+        } else {
+          response = await fetch(targetUrl, {
+            method: "POST",
+            headers: reqHeaders,
+            body: reqBody,
+            signal: controller ? controller.signal : undefined,
+          });
+        }
       } catch (error) {
         hzieeThrowIfAborted(outerSignal);
+        if (error && error.reason) throw error;
         if (timedOut || (controller && controller.signal.aborted)) {
           throw hzieeCaptchaError(
             "连接 DeepSeek 超时：请检查网络后重试",
@@ -2380,8 +2505,8 @@
       }
       return code;
     } finally {
-      clearTimeout(timer);
-      if (outerSignal && typeof outerSignal.removeEventListener === "function") {
+      if (timer) clearTimeout(timer);
+      if (controller && outerSignal && typeof outerSignal.removeEventListener === "function") {
         outerSignal.removeEventListener("abort", onOuterAbort);
       }
     }
@@ -2640,7 +2765,7 @@
 
   async function hzieeOpenCourseMenu(category, signal) {
     const route = hzieeCategoryRoute(category);
-    const url = new URL(route, location.href).href;
+    const url = new URL("/selection/student/course-selection/" + route, location.href).href;
     const label = route === "public" ? "公选课选课" : category;
     const ready = () =>
       location.href === url &&
@@ -3273,7 +3398,7 @@
     for (let i = 0; i < items.length; i++) {
       const { category, id, name, courses: list } = items[i];
       hzieeThrowIfAborted(signal);
-      if (!hzieeIsSupportedUrl(location.href) && hzieeDetectAdapterMode() !== "hziee") {
+      if (!hzieeIsSelectionAppUrl(location.href) && hzieeDetectAdapterMode() !== "hziee") {
         throw new Error("请先打开选课页面");
       }
       const label = "第 " + (i + 1) + "/" + items.length + " 门";
@@ -5935,6 +6060,10 @@ const remainSec = Math.max(1, Math.ceil(cooldownRemainMs / 1000));
         updateStatusDisplay();
       };
     }
+    const hzieeSectionEl = getPanelEl("cg-hziee-section");
+    if (hzieeSectionEl && hzieeGetEffectiveMode() === "hziee") {
+      hzieeSectionEl.open = true;
+    }
     syncHzieePanelState();
     // 停止抢课
 const stopBtn = getPanelEl("cg-stop-btn");
@@ -7740,4 +7869,15 @@ true,
     }
     return true;
   };
+  // 在油猴（@grant 沙箱）环境下同步镜像全局接口到页面 unsafeWindow，便于控制台调试与内联交互
+  if (typeof unsafeWindow !== "undefined" && unsafeWindow && unsafeWindow !== window) {
+    try {
+      unsafeWindow.grab = window.grab;
+      unsafeWindow.showGrabberUI = window.showGrabberUI;
+      unsafeWindow.editCourseUI = window.editCourseUI;
+      unsafeWindow.removeCourseUI = window.removeCourseUI;
+      unsafeWindow.saveCourseEditUI = window.saveCourseEditUI;
+      unsafeWindow.cancelCourseEditUI = window.cancelCourseEditUI;
+    } catch (e) {}
+  }
 })();

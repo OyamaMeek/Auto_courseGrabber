@@ -109,7 +109,14 @@ https://www.douyin.com/video/7651581603861720441
 
 ## 📦 安装使用
 
-### 方法一：直接使用（推荐）
+### 方法一：油猴（Tampermonkey）一键安装（推荐）
+
+1. 先安装浏览器扩展 **Tampermonkey（篡改猴）**（Chrome 需在扩展管理页开启「开发者模式 / 允许运行用户脚本」）。
+2. 直接点击下方一键安装链接，油猴会自动弹出安装确认页，点击「安装」即可：
+   - **一键安装链接**：[courseGrabber.user.js](https://raw.githubusercontent.com/OyamaMeek/Auto_courseGrabber/master/courseGrabber.user.js)
+3. 已预填 HZIEE 教务地址 `http://124.160.107.92:1004/selection/*`（同时覆盖已选课程页与选课页）及正方通用规则，并原生启用 `GM_xmlhttpRequest`（在油猴环境下调用 DeepSeek 验证码识别不受浏览器 CORS 跨域限制）。
+
+### 方法二：浏览器控制台直接使用
 
 1. **登录教务系统**
    - 打开浏览器，登录到学校教务系统
@@ -127,7 +134,7 @@ https://www.douyin.com/video/7651581603861720441
    - 脚本运行后会在页面右上角显示操作面板
    - 如果界面被隐藏，在控制台输入 `showGrabberUI()` 重新显示
 
-### 方法二：浏览器书签
+### 方法三：浏览器书签
 
 1. 创建新书签，将以下代码作为书签地址：
 ```javascript

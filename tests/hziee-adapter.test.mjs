@@ -996,3 +996,125 @@ test("grab.start 与定时开抢支持导入的 HZIEE 清单", async () => {
   assert.equal(res.ok, true);
   assert.equal(submitCount, 1);
 });
+
+test("在 /selection/student/selected 页面自动识别 HZIEE 模式并可跨路由切换到选课页", async () => {
+  const peId = "(2026-2027-2)-P0000001-00001-1";
+  const submitted = [];
+
+  const env = createHzieeSandbox({
+    url: "http://124.160.107.92:1004/selection/student/selected",
+    tabs: [],
+    activeTab: "selected",
+    menus: [
+      {
+        label: "体育课选课",
+        href: "http://124.160.107.92:1004/selection/student/course-selection/pe",
+        onClick() {
+          env.setUrl("http://124.160.107.92:1004/selection/student/course-selection/pe");
+          env.dataStore.pe = [
+            [{ id: peId, name: "示例体育课", remaining: 3, status: "未选" }],
+          ];
+          env.setCurrentTab("pe");
+        },
+      },
+    ],
+    pagesByTab: { selected: [[]] },
+  });
+
+  assert.equal(env.hziee.detectMode(), "hziee");
+  env.selectBtn.onclick = () => {
+    const row = env.dataStore.pe[0].find((r) => r.checked);
+    submitted.push(row?.id);
+    if (row) {
+      row.status = "已选";
+      env.renderTable();
+    }
+  };
+
+  const res = await env.hziee.run(
+    {
+      items: [{ name: "示例体育课", category: "体育课选课", id: peId }],
+    },
+    { solveCaptcha: async () => "8899" },
+  );
+
+  assert.equal(res.ok, true, res.message);
+  assert.deepEqual(submitted, [peId]);
+});
+
+test("油猴环境：优先使用 GM_xmlhttpRequest 调用 DeepSeek 并镜像全局接口到 unsafeWindow", async () => {
+  const gmCalls = [];
+  const fakeUnsafeWindow = {};
+  const documentObj = {
+    readyState: "complete",
+    head: new MiniElement("head"),
+    body: new MiniElement("body"),
+    createElement: (tag) => new MiniElement(tag),
+    getElementById: () => null,
+    querySelector: () => null,
+    querySelectorAll: () => [],
+    addEventListener() {},
+  };
+  const windowObj = { document: documentObj, alert() {} };
+
+  vm.runInNewContext(source, {
+    window: windowObj,
+    globalThis: windowObj,
+    unsafeWindow: fakeUnsafeWindow,
+    document: documentObj,
+    location: new URL("http://124.160.107.92:1004/selection/student/selected"),
+    GM_xmlhttpRequest(opts) {
+      gmCalls.push(opts);
+      if (gmCalls.length === 1) {
+        opts.onload({ status: 429, responseText: '{"error":{"message":"busy"}}' });
+      } else {
+        opts.onload({
+          status: 200,
+          responseText: JSON.stringify({ choices: [{ message: { content: "1024" } }] }),
+        });
+      }
+      return { abort() {} };
+    },
+    URL,
+    AbortController,
+    console: { log() {}, warn() {}, error() {} },
+    alert() {},
+    setTimeout,
+    clearTimeout,
+    setInterval: () => 1,
+    clearInterval: () => {},
+    Date,
+    Math,
+    Array,
+    Object,
+    String,
+    Number,
+    RegExp,
+    JSON,
+    Set,
+    Map,
+    Promise,
+    Error,
+  });
+
+  assert.equal(fakeUnsafeWindow.grab, windowObj.grab);
+  assert.equal(fakeUnsafeWindow.showGrabberUI, windowObj.showGrabberUI);
+
+  windowObj.grab.hziee.setTimings({ captchaRetryDelaysMs: [5, 5] });
+  windowObj.grab.hziee.setConfig({ apiKey: "sk-gm-test-key" });
+  const code = await windowObj.grab.hziee.helpers.recognizeCaptcha(SAMPLE_IMG_1);
+  assert.equal(code, "1024");
+  assert.equal(gmCalls.length, 2);
+  assert.equal(gmCalls[0].headers.Authorization, "Bearer sk-gm-test-key");
+});
+
+test("courseGrabber.user.js 包含一键安装所需的油猴元数据与目标网址", () => {
+  const userJs = readFileSync(new URL("../courseGrabber.user.js", import.meta.url), "utf8");
+  assert.match(userJs, /==UserScript==/);
+  assert.match(userJs, /@match\s+http:\/\/124\.160\.107\.92:1004\/selection\/\*/);
+  assert.match(userJs, /@include\s+http:\/\/124\.160\.107\.92:1004\/selection\/\*/);
+  assert.match(userJs, /@grant\s+GM_xmlhttpRequest/);
+  assert.match(userJs, /@grant\s+unsafeWindow/);
+  assert.match(userJs, /@connect\s+api\.deepseek\.com/);
+  assert.match(userJs, /@require\s+https:\/\/raw\.githubusercontent\.com\/OyamaMeek\/Auto_courseGrabber\/master\/courseGrabber\.js/);
+});
