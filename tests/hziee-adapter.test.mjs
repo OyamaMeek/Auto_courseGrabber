@@ -288,6 +288,7 @@ function createHzieeSandbox({
   captchaSrc = SAMPLE_IMG_1,
   captchaValue = "",
   fetchImpl = null,
+  localStorage = null,
 } = {}) {
   const head = new MiniElement("head");
   const body = new MiniElement("body");
@@ -513,6 +514,7 @@ function createHzieeSandbox({
     setInterval: () => 1,
     clearInterval: () => {},
     fetch: fetchImpl || (() => Promise.reject(new Error("unexpected fetch"))),
+    ...(localStorage ? { localStorage } : {}),
     Date,
     Math,
     Array,
@@ -1118,4 +1120,207 @@ test("courseGrabber.user.js 包含一键安装所需的油猴元数据与完整�
   assert.match(userJs, /@connect\s+api\.deepseek\.com/);
   assert.doesNotMatch(userJs, /@require\b/);
   assert.equal(userJs.endsWith(source), true);
+});
+
+test("支持导入插件 courses.json（含第一/第二志愿）与 config.json，并渲染与持久化", async () => {
+  const storageMap = new Map();
+  const mockStorage = {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => storageMap.set(k, String(v)),
+    removeItem: (k) => storageMap.delete(k),
+  };
+
+  const pluginCoursesJson = {
+    items: [
+      {
+        name: "英语2-阅读",
+        category: "英语选修课",
+        id: "(2026-2027-2)-J9031032-41171-4",
+      },
+      {
+        name: "体育-木球",
+        category: "体育课选课",
+        id: "(2026-2027-2)-G0900073-40528-2",
+        alternatives: [
+          {
+            name: "体育-匹克球",
+            id: "(2026-2027-2)-G0900218-20189102-3",
+          },
+        ],
+      },
+      {
+        name: "创新创业教育实践（网易AI开发模块）",
+        category: "创新创业教育实践课程",
+        id: "(2026-2027-2)-P9002021-29011-1",
+      },
+      {
+        name: "信息检索与利用",
+        category: "校公选课",
+        id: "(2026-2027-2)-R2122012-20191038-1",
+      },
+      {
+        name: "教育戏剧",
+        category: "校公选课",
+        id: "(2026-2027-2)-R1920012-04180-1",
+      },
+    ],
+  };
+
+  const secretKey = "sk-plugin-import-never-store-999";
+  const env = createHzieeSandbox({ localStorage: mockStorage });
+
+  // 通过文件选择器同时导入 courses.json 与 config.json
+  const fileEl = env.document.getElementById("cg-hziee-file");
+  assert.ok(fileEl);
+  fileEl.files = [
+    {
+      name: "courses.json",
+      text: async () => JSON.stringify(pluginCoursesJson, null, 2),
+    },
+    {
+      name: "config.json",
+      text: async () => JSON.stringify({ apiKey: secretKey, model: "deepseek-chat" }),
+    },
+  ];
+  await fileEl.onchange();
+
+  const plan = env.hziee.getPlan();
+  assert.equal(plan.kind, "items");
+  assert.equal(plan.totalGroups, 5);
+  assert.equal(plan.totalChoices, 6);
+  assert.equal(plan.backupCount, 1);
+  assert.deepEqual(
+    plan.groups.map((g) => g.category),
+    ["体育课选课", "校公选课", "校公选课", "创新创业教育实践课程", "英语选修课"],
+  );
+  assert.equal(plan.groups[0].choices[0].label, "第一志愿");
+  assert.equal(plan.groups[0].choices[0].name, "体育-木球");
+  assert.equal(plan.groups[0].choices[1].label, "第二志愿");
+  assert.equal(plan.groups[0].choices[1].name, "体育-匹克球");
+
+  // UI 队列与 HZIEE 预览区均展示第一/第二志愿
+  const courseListEl = env.document.getElementById("cg-course-list");
+  const planListEl = env.document.getElementById("cg-hziee-plan-list");
+  const badgeEl = env.document.getElementById("cg-course-count-badge");
+  assert.equal(badgeEl.textContent, "5 门 · JSON");
+  assert.match(courseListEl.innerHTML, /第一志愿/);
+  assert.match(courseListEl.innerHTML, /第二志愿/);
+  assert.match(courseListEl.innerHTML, /体育-木球/);
+  assert.match(courseListEl.innerHTML, /体育-匹克球/);
+  assert.match(planListEl.innerHTML, /第二志愿/);
+
+  // config.json 已生效且密钥不写入 localStorage 与日志
+  assert.equal(env.hziee.getConfig().hasApiKey, true);
+  assert.equal(env.hziee.getConfig().model, "deepseek-chat");
+  assert.equal(env.logs.join("\n").includes(secretKey), false);
+  for (const val of storageMap.values()) {
+    assert.equal(val.includes(secretKey), false);
+  }
+
+  // 刷新页面后自动从 localStorage 恢复课程清单（但不恢复 apiKey）
+  const envReloaded = createHzieeSandbox({ localStorage: mockStorage });
+  assert.equal(envReloaded.hziee.getPlan().totalGroups, 5);
+  assert.equal(envReloaded.hziee.getPlan().backupCount, 1);
+  assert.equal(envReloaded.hziee.getConfig().hasApiKey, false);
+
+  // 清空后同时移除持久化缓存
+  envReloaded.hziee.setCourseConfig(null);
+  assert.equal(envReloaded.hziee.getPlan(), null);
+  assert.equal(storageMap.size, 0);
+});
+
+test("插件 items 模式支持第一志愿满员跳过与拒选顺延至第二志愿，并支持单门执行范围", async () => {
+  const pe1 = "(2026-2027-2)-G0900073-40528-2";
+  const pe2 = "(2026-2027-2)-G0900218-20189102-3";
+  const pub1 = "(2026-2027-2)-R2122012-20191038-1";
+  const submitted = [];
+
+  // 场景 A：第一志愿满员（余量 0）→ 自动跳过并直接选第二志愿，且通过 setRunScope(0) 仅执行第 1 门
+  const envA = createHzieeSandbox({
+    url: "http://124.160.107.92:1004/selection/student/course-selection/pe",
+    tabs: [],
+    activeTab: "pe",
+    pagesByTab: {
+      pe: [
+        [
+          { id: pe1, name: "体育-木球", remaining: 0, status: "未选" },
+          { id: pe2, name: "体育-匹克球", remaining: 2, status: "未选" },
+        ],
+      ],
+    },
+  });
+  envA.selectBtn.onclick = () => {
+    const row = envA.dataStore.pe[0].find((r) => r.checked);
+    submitted.push(row?.id);
+    if (row) {
+      row.status = "已选";
+      envA.renderTable();
+      envA.captchaInput.value = "";
+    }
+  };
+
+  envA.hziee.importPluginJson({
+    items: [
+      {
+        name: "体育-木球",
+        category: "体育课选课",
+        id: pe1,
+        alternatives: [{ name: "体育-匹克球", id: pe2 }],
+      },
+      { name: "信息检索与利用", category: "校公选课", id: pub1 },
+    ],
+  });
+  envA.hziee.setRunScope(0);
+
+  const resA = await envA.hziee.run(null, { solveCaptcha: async () => "2468" });
+  assert.equal(resA.ok, true, resA.message);
+  assert.deepEqual(submitted, [pe2]);
+  assert.equal(envA.hziee.getChoiceStatuses()[pe1].status, "已满");
+  assert.equal(envA.hziee.getChoiceStatuses()[pe2].status, "已选");
+
+  // 场景 B：第一志愿提交后收到明确拒选（名额不足）→ 自动顺延至第二志愿并选上
+  const submittedB = [];
+  const envB = createHzieeSandbox({
+    url: "http://124.160.107.92:1004/selection/student/course-selection/pe",
+    tabs: [],
+    activeTab: "pe",
+    pagesByTab: {
+      pe: [
+        [
+          { id: pe1, name: "体育-木球", remaining: 1, status: "未选" },
+          { id: pe2, name: "体育-匹克球", remaining: 3, status: "未选" },
+        ],
+      ],
+    },
+  });
+  envB.selectBtn.onclick = () => {
+    const row = envB.dataStore.pe[0].find((r) => r.checked);
+    submittedB.push(row?.id);
+    if (row?.id === pe1) {
+      envB.pushMessage("选课失败：名额不足");
+      envB.captchaInput.value = "";
+    } else if (row?.id === pe2) {
+      row.status = "已选";
+      envB.renderTable();
+      envB.captchaInput.value = "";
+    }
+  };
+
+  const resB = await envB.hziee.run(
+    {
+      items: [
+        {
+          name: "体育-木球",
+          category: "体育课选课",
+          id: pe1,
+          alternatives: [{ name: "体育-匹克球", id: pe2 }],
+        },
+      ],
+    },
+    { solveCaptcha: async () => "1357" },
+  );
+  assert.equal(resB.ok, true, resB.message);
+  assert.deepEqual(submittedB, [pe1, pe2]);
+  assert.equal(envB.hziee.getChoiceStatuses()[pe1].status, "已拒选");
+  assert.equal(envB.hziee.getChoiceStatuses()[pe2].status, "已选");
 });

@@ -2003,9 +2003,12 @@
     "本专业选课",
   ];
 
+  const HZIEE_CONFIG_STORAGE_KEY = "__AUTO_COURSE_GRABBER_HZIEE_COURSE_CONFIG_V1__";
   let hzieeModeOverride = "auto"; // "auto" | "zhengfang" | "hziee"
   let hzieeSelectedCategory = "";
   let hzieeCourseConfig = null; // 可导入 { items } / { category, courses } / [id...]
+  let hzieeSelectedItemIndex = -1; // -1: 全部按顺序；>=0: 仅执行指定门次
+  const hzieeChoiceStatuses = new Map(); // id -> { status, remaining, name }
   let hzieeRunning = false;
   let hzieeSubmitted = false;
   let hzieePendingCourse = null;
@@ -2640,6 +2643,13 @@
         ...group,
         id: item.id,
         name: choices.map((choice) => choice.name).join(" → "),
+        choices: choices.map((choice, idx) => ({
+          index: idx,
+          label: hzieePreferenceLabel(idx),
+          name: choice.name.trim(),
+          id: choice.id,
+          category: item.category,
+        })),
       };
     });
     hzieeCheckList(groups.flatMap((group) => group.courses));
@@ -2649,6 +2659,268 @@
         HZIEE_ITEM_CATEGORY_ORDER.indexOf(b.category),
     );
   }
+
+  function hzieeBuildPlan(config) {
+    if (config === null || config === undefined) return null;
+    const items = hzieeReadCourseItems(config);
+    if (items) {
+      const groups = items.map((item, idx) => ({
+        index: idx,
+        category: item.category,
+        name: item.name,
+        courses: item.courses.slice(),
+        choices: Array.isArray(item.choices)
+          ? item.choices.map((c) => ({ ...c }))
+          : item.courses.map((id, cIdx) => ({
+              index: cIdx,
+              label: hzieePreferenceLabel(cIdx),
+              name: "",
+              id,
+              category: item.category,
+            })),
+      }));
+      const totalChoices = groups.reduce((sum, g) => sum + g.choices.length, 0);
+      return {
+        kind: "items",
+        groups,
+        totalGroups: groups.length,
+        totalChoices,
+        backupCount: Math.max(0, totalChoices - groups.length),
+      };
+    }
+    const single = hzieeReadCourseConfig(config);
+    const choices = single.courses.map((id, idx) => ({
+      index: idx,
+      label: hzieePreferenceLabel(idx),
+      name: "",
+      id,
+      category: single.category,
+    }));
+    const groups = choices.length
+      ? [
+          {
+            index: 0,
+            category: single.category || "当前页",
+            name: single.category || "当前页志愿",
+            courses: single.courses.slice(),
+            choices,
+          },
+        ]
+      : [];
+    return {
+      kind: "single",
+      groups,
+      totalGroups: groups.length,
+      totalChoices: choices.length,
+      backupCount: Math.max(0, choices.length - (groups.length ? 1 : 0)),
+    };
+  }
+
+  function hzieeIsPluginSettingsConfig(parsed) {
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return false;
+    }
+    if ("items" in parsed || "courses" in parsed || "category" in parsed) {
+      return false;
+    }
+    return "apiKey" in parsed || "model" in parsed;
+  }
+
+  function hzieeSaveStoredCourseConfig(config) {
+    try {
+      if (typeof localStorage === "undefined" || !localStorage) return;
+      if (config === null || config === undefined) {
+        localStorage.removeItem(HZIEE_CONFIG_STORAGE_KEY);
+      } else {
+        localStorage.setItem(HZIEE_CONFIG_STORAGE_KEY, JSON.stringify(config));
+      }
+    } catch (e) {
+      // 忽略无存储权限/沙盒异常
+    }
+  }
+
+  function hzieeResetChoiceStatuses(config) {
+    hzieeChoiceStatuses.clear();
+    if (config === null || config === undefined) return;
+    try {
+      const plan = hzieeBuildPlan(config);
+      if (!plan) return;
+      for (const group of plan.groups) {
+        for (const choice of group.choices) {
+          hzieeChoiceStatuses.set(choice.id, {
+            status: "待查找",
+            remaining: null,
+            name: choice.name || "",
+          });
+        }
+      }
+    } catch (e) {
+      // 忽略无效清单
+    }
+  }
+
+  function hzieeMarkChoiceStatus(id, status, row = null) {
+    if (!id) return;
+    const prev = hzieeChoiceStatuses.get(id) || {
+      status: "待查找",
+      remaining: null,
+      name: "",
+    };
+    const next = {
+      status,
+      remaining:
+        row && Number.isSafeInteger(row.remaining) && row.remaining >= 0
+          ? row.remaining
+          : prev.remaining,
+      name: (row && row.name) || prev.name || "",
+    };
+    hzieeChoiceStatuses.set(id, next);
+    if (typeof syncHzieePanelState === "function") {
+      syncHzieePanelState();
+    }
+    if (
+      TARGET_COURSES.length === 0 &&
+      hzieeCourseConfig !== null &&
+      typeof updateCourseList === "function"
+    ) {
+      updateCourseList();
+    }
+  }
+
+  function hzieeUpdateScannedChoiceStatuses(list, found, start, complete) {
+    if (!Array.isArray(list) || !list.length) return;
+    let changed = false;
+    for (let idx = 0; idx < list.length; idx++) {
+      const id = list[idx];
+      const matches = found.filter((row) => row.id === id);
+      const row = matches[0];
+      const prev = hzieeChoiceStatuses.get(id) || {
+        status: "待查找",
+        remaining: null,
+        name: "",
+      };
+      let status = prev.status;
+      let remaining = prev.remaining;
+      let name = prev.name;
+      if (matches.length > 1) {
+        status = "课号重复";
+        remaining = null;
+      } else if (!row && complete) {
+        status = "未找到";
+        remaining = null;
+      } else if (row) {
+        name = row.name || name;
+        remaining =
+          Number.isSafeInteger(row.remaining) && row.remaining >= 0
+            ? row.remaining
+            : null;
+        if (row.status === "已选") status = "已选";
+        else if (prev.status === "已拒选") status = "已拒选";
+        else if (!hzieeAvailable(row)) status = row.remaining === 0 ? "已满" : "不可选";
+        else status = idx < start ? "已跳过" : "可选";
+      }
+      if (
+        status !== prev.status ||
+        remaining !== prev.remaining ||
+        name !== prev.name
+      ) {
+        hzieeChoiceStatuses.set(id, { status, remaining, name });
+        changed = true;
+      }
+    }
+    if (changed) {
+      if (typeof syncHzieePanelState === "function") {
+        syncHzieePanelState();
+      }
+      if (
+        TARGET_COURSES.length === 0 &&
+        hzieeCourseConfig !== null &&
+        typeof updateCourseList === "function"
+      ) {
+        updateCourseList();
+      }
+    }
+  }
+
+  function hzieeApplyCourseConfig(config, options = {}) {
+    if (config === null || config === undefined || config === "") {
+      hzieeCourseConfig = null;
+      hzieeSelectedItemIndex = -1;
+      hzieeChoiceStatuses.clear();
+      hzieeSaveStoredCourseConfig(null);
+      if (typeof syncHzieePanelState === "function") syncHzieePanelState();
+      if (typeof updateCourseList === "function") updateCourseList();
+      return null;
+    }
+    const parsed = typeof config === "string" ? JSON.parse(config) : config;
+    const plan = hzieeBuildPlan(parsed);
+    hzieeCourseConfig = parsed;
+    hzieeSelectedItemIndex = -1;
+    hzieeResetChoiceStatuses(parsed);
+    hzieeSaveStoredCourseConfig(parsed);
+    if (
+      options &&
+      options.autoSwitchMode &&
+      hzieeModeOverride === "auto" &&
+      hzieeDetectAdapterMode() !== "hziee"
+    ) {
+      hzieeModeOverride = "hziee";
+    }
+    if (typeof syncHzieePanelState === "function") syncHzieePanelState();
+    if (typeof updateCourseList === "function") updateCourseList();
+    return plan;
+  }
+
+  function hzieeImportPluginJson(rawOrObj, options = {}) {
+    let parsed;
+    if (typeof rawOrObj === "string") {
+      const text = rawOrObj.trim();
+      if (!text) {
+        throw new Error("JSON 内容为空");
+      }
+      try {
+        parsed = JSON.parse(text);
+      } catch (e) {
+        throw new Error("不是有效的 JSON 格式");
+      }
+    } else {
+      parsed = rawOrObj;
+    }
+    if (hzieeIsPluginSettingsConfig(parsed)) {
+      if (typeof parsed.apiKey === "string") {
+        hzieeConfig.apiKey = parsed.apiKey.trim();
+      }
+      if (typeof parsed.model === "string" && parsed.model.trim()) {
+        hzieeConfig.model = parsed.model.trim();
+      }
+      if (typeof syncHzieePanelState === "function") syncHzieePanelState();
+      return {
+        kind: "config",
+        hasApiKey: Boolean(hzieeConfig.apiKey),
+        model: hzieeConfig.model,
+      };
+    }
+    const plan = hzieeApplyCourseConfig(parsed, options);
+    return {
+      kind: plan.kind,
+      plan,
+    };
+  }
+
+  function hzieeLoadStoredCourseConfig() {
+    try {
+      if (typeof localStorage === "undefined" || !localStorage) return;
+      const raw = localStorage.getItem(HZIEE_CONFIG_STORAGE_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      hzieeBuildPlan(parsed);
+      hzieeCourseConfig = parsed;
+      hzieeResetChoiceStatuses(parsed);
+    } catch (e) {
+      // 忽略损坏的本地缓存
+    }
+  }
+  hzieeLoadStoredCourseConfig();
 
   function hzieeCategoryRoute(category) {
     return category === "本专业选课"
@@ -2965,6 +3237,7 @@
       const complete =
         list.every((id) => found.some((row) => row.id === id)) ||
         hzieeOne(".el-pagination .btn-next").disabled;
+      hzieeUpdateScannedChoiceStatuses(list, found, start, complete);
       if (complete) break;
       await hzieeStepPage(1, context);
     }
@@ -3168,6 +3441,7 @@
     }
     hzieeSubmitted = true;
     button.click();
+    hzieeMarkChoiceStatus(target.id, "待核实", row);
     return (
       target.label +
       "已点击一次“选定课程”。请查看系统提示并到“已选课程”核实结果。"
@@ -3366,6 +3640,7 @@
       if (!outcome) return title;
       if (target.independent) {
         log(target.label + " " + outcome, outcome === "已选" ? "success" : "warning", target.id);
+        hzieeMarkChoiceStatus(target.id, outcome);
         hzieeSubmitted = false;
         if (outcome === "已选") {
           state.success = true;
@@ -3376,6 +3651,7 @@
         return;
       }
       log(target.label + "收到明确拒选提示，继续查找后续志愿", "warning", target.id);
+      hzieeMarkChoiceStatus(target.id, "已拒选");
       const rejected =
         hzieeProgress && hzieeProgress.key === target.key
           ? hzieeProgress.rejected
@@ -3422,6 +3698,7 @@
         hzieeThrowIfAborted(signal);
         if (!match) {
           if (selected) {
+            hzieeMarkChoiceStatus(selected.id, "已选", selected);
             selectedCourses.add(selected.id);
             activeCourses.delete(selected.id);
           }
@@ -3432,6 +3709,21 @@
           break;
         }
         const index = list.indexOf(match.id);
+        const choiceMeta = Array.isArray(items[i].choices) ? items[i].choices[index] : null;
+        if (list.length > 1 && index > start) {
+          log(
+            label +
+              " · 跳过 " +
+              (index - start) +
+              " 个不可选志愿，尝试" +
+              hzieePreferenceLabel(index) +
+              "（" +
+              ((choiceMeta && choiceMeta.name) || match.name) +
+              "）",
+            "info",
+            match.id,
+          );
+        }
         const target = {
           ...context,
           id: match.id,
@@ -3448,6 +3740,19 @@
         if (result === "已选") break;
         if (result) return result;
         start = index + 1;
+        if (start < list.length) {
+          const nextMeta = Array.isArray(items[i].choices) ? items[i].choices[start] : null;
+          log(
+            label +
+              " · " +
+              hzieePreferenceLabel(index) +
+              "已拒选，自动顺延至" +
+              hzieePreferenceLabel(start) +
+              (nextMeta && nextMeta.name ? "（" + nextMeta.name + "）" : ""),
+            "info",
+            list[start],
+          );
+        }
         hzieePendingCourse = null;
       }
     }
@@ -3587,12 +3892,24 @@
       return { ok: false, status: "running", message: "抢课脚本已在运行中" };
     }
 
-    const effectiveConfig =
-      customConfig !== null && customConfig !== undefined
-        ? customConfig
-        : hzieeCourseConfig !== null
-          ? hzieeCourseConfig
-          : hzieeBuildConfigFromQueue(TARGET_COURSES);
+    const isDefaultConfig = customConfig === null || customConfig === undefined;
+    const effectiveConfig = !isDefaultConfig
+      ? customConfig
+      : hzieeCourseConfig !== null
+        ? hzieeCourseConfig
+        : hzieeBuildConfigFromQueue(TARGET_COURSES);
+
+    const resolveScopedItems = (rawItems) => {
+      if (
+        isDefaultConfig &&
+        rawItems &&
+        hzieeSelectedItemIndex >= 0 &&
+        hzieeSelectedItemIndex < rawItems.length
+      ) {
+        return [rawItems[hzieeSelectedItemIndex]];
+      }
+      return rawItems;
+    };
 
     const solveCaptcha =
       options && typeof options.solveCaptcha === "function"
@@ -3623,7 +3940,15 @@
     isRunning = true;
     attemptCount += 1;
 
-    const ids = hzieeCollectCourseIds(effectiveConfig);
+    let scopedItems = null;
+    try {
+      scopedItems = resolveScopedItems(hzieeReadCourseItems(effectiveConfig));
+    } catch (e) {
+      scopedItems = null;
+    }
+    const ids = scopedItems
+      ? scopedItems.flatMap((group) => group.courses)
+      : hzieeCollectCourseIds(effectiveConfig);
     courseStates.clear();
     activeCourses.clear();
     for (const id of ids) {
@@ -3683,7 +4008,7 @@
     log("🚀 开始 HZIEE 选课核对", "success");
 
     try {
-      const items = hzieeReadCourseItems(effectiveConfig);
+      const items = resolveScopedItems(hzieeReadCourseItems(effectiveConfig));
       const message = items
         ? await hzieeSelectIndependentCourses(items, solveCaptcha, signal)
         : await hzieeRunSelection(effectiveConfig, solveCaptcha, signal);
@@ -3788,21 +4113,27 @@
       hasCustomSolver: typeof hzieeConfig.solveCaptcha === "function",
     }),
     setCourseConfig: (config) => {
-      if (config === null || config === undefined || config === "") {
-        hzieeCourseConfig = null;
-        if (typeof syncHzieePanelState === "function") syncHzieePanelState();
-        return true;
-      }
-      const parsed = typeof config === "string" ? JSON.parse(config) : config;
-      const items = hzieeReadCourseItems(parsed);
-      if (!items) {
-        hzieeReadCourseConfig(parsed);
-      }
-      hzieeCourseConfig = parsed;
-      if (typeof syncHzieePanelState === "function") syncHzieePanelState();
+      hzieeApplyCourseConfig(config);
       return true;
     },
+    importPluginJson: (input, options = {}) => hzieeImportPluginJson(input, options),
     getCourseConfig: () => hzieeCourseConfig,
+    getPlan: () => (hzieeCourseConfig !== null ? hzieeBuildPlan(hzieeCourseConfig) : null),
+    setRunScope: (index) => {
+      const num = Number(index);
+      hzieeSelectedItemIndex = Number.isInteger(num) && num >= 0 ? num : -1;
+      if (typeof syncHzieePanelState === "function") syncHzieePanelState();
+      if (typeof updateCourseList === "function") updateCourseList();
+      return hzieeSelectedItemIndex;
+    },
+    getRunScope: () => hzieeSelectedItemIndex,
+    getChoiceStatuses: () => {
+      const out = {};
+      for (const [id, info] of hzieeChoiceStatuses.entries()) {
+        out[id] = { ...info };
+      }
+      return out;
+    },
     run: (config = null, options = {}) => hzieeRun(config, options),
     stop: () => stopGrabbing(),
     resetSubmitted: () => {
@@ -3820,6 +4151,7 @@
       submitted: hzieeSubmitted,
       category: hzieeSelectedCategory,
       hasCourseConfig: hzieeCourseConfig !== null,
+      selectedItemIndex: hzieeSelectedItemIndex,
       expectedUrl: hzieeExpectedUrl,
     }),
     setTimings: (patch = {}) => {
@@ -3838,6 +4170,7 @@
       checkList: hzieeCheckList,
       readCourseConfig: hzieeReadCourseConfig,
       readCourseItems: hzieeReadCourseItems,
+      buildPlan: hzieeBuildPlan,
       categoryRoute: hzieeCategoryRoute,
       isCourseRejection: hzieeIsCourseRejection,
       isSupportedUrl: hzieeIsSupportedUrl,
@@ -5134,6 +5467,22 @@ gap: 5px;
                 overflow-wrap: anywhere;
             }
 .cg-course-meta { color: var(--cg-muted); font-size: 11px; }
+.cg-hziee-plan-list { display: flex; flex-direction: column; gap: 6px; margin-top: 6px; max-height: 220px; overflow-y: auto; scrollbar-color: #45657f transparent; scrollbar-width: thin; }
+.cg-hziee-plan-group { background: #0a2033; border: 1px solid #244762; border-radius: 8px; padding: 7px 9px; }
+.cg-hziee-plan-group-dim { opacity: 0.55; }
+.cg-hziee-plan-head { display: flex; align-items: center; justify-content: space-between; gap: 6px; margin-bottom: 5px; flex-wrap: wrap; }
+.cg-hziee-plan-title { font-size: 12px; font-weight: 700; color: var(--cg-text); overflow-wrap: anywhere; }
+.cg-hziee-choice-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 6px; padding: 4px 0; border-top: 1px dashed rgba(69, 101, 127, 0.35); font-size: 11px; }
+.cg-hziee-choice-row:first-of-type { border-top: none; padding-top: 2px; }
+.cg-hziee-choice-main { display: flex; flex-direction: column; gap: 2px; min-width: 0; flex: 1; }
+.cg-hziee-choice-line { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
+.cg-hziee-choice-id { font-family: "SFMono-Regular", Consolas, "Liberation Mono", monospace; font-size: 10.5px; color: var(--cg-muted); overflow-wrap: anywhere; }
+.cg-pref-badge { display: inline-flex; align-items: center; padding: 1px 6px; border-radius: 999px; font-size: 10px; font-weight: 700; flex-shrink: 0; }
+.cg-pref-badge-1 { background: rgba(66, 214, 164, 0.16); border: 1px solid rgba(66, 214, 164, 0.45); color: #9ef2d2; }
+.cg-pref-badge-2 { background: rgba(134, 213, 255, 0.14); border: 1px solid rgba(134, 213, 255, 0.42); color: #9adfff; }
+.cg-pref-badge-3 { background: rgba(243, 182, 77, 0.14); border: 1px solid rgba(243, 182, 77, 0.42); color: #ffe0a3; }
+.cg-section-head-actions { display: inline-flex; align-items: center; gap: 6px; }
+.cg-btn-xs { padding: 2px 7px; font-size: 10.5px; line-height: 1.4; }
 .cg-inline-editor { margin-top: 9px; padding-top: 9px; border-top: 1px solid #234660; display: flex; flex-direction: column; gap: 6px; }
 .cg-inline-editor-grid { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 6px; }
             .cg-status-dot {
@@ -5447,7 +5796,10 @@ ui._cgInstanceId = currentInstanceId;
                 <div class="cg-section">
 <div class="cg-section-head">
 <div class="cg-section-title">📋 目标课程队列</div>
+<div class="cg-section-head-actions">
+<button class="cg-btn cg-btn-ghost cg-btn-xs" id="cg-quick-import-json" title="导入插件 courses.json 或 config.json">📂 导入JSON</button>
 <span class="cg-badge" id="cg-course-count-badge">0 门</span>
+</div>
                     </div>
                     <div class="cg-course-list" id="cg-course-list"></div>
                 </div>
@@ -5489,15 +5841,23 @@ ui._cgInstanceId = currentInstanceId;
 <input type="text" class="cg-input cg-filter-input" id="cg-hziee-model" value="deepseek-flash" placeholder="deepseek-flash">
 </div>
 <div class="cg-field">
-<span class="cg-field-label">导入多门课/志愿 JSON（支持 items 或 category+courses）</span>
-<textarea class="cg-input cg-filter-input" id="cg-hziee-json" rows="3" placeholder='例: {"category":"校公选课","courses":["(2026-2027-2)-A0000001-00001-1"]}'></textarea>
+<span class="cg-field-label">导入插件 JSON（支持 courses.json 的 items+第一/第二/第三志愿、category+courses 及 config.json）</span>
+<input type="file" id="cg-hziee-file" accept=".json,application/json" multiple style="display: none;">
+<textarea class="cg-input cg-filter-input" id="cg-hziee-json" rows="3" placeholder='例: {"items":[{"name":"体育-木球","category":"体育课选课","id":"(2026-2027-2)-G0900073-40528-2","alternatives":[{"name":"体育-匹克球","id":"(2026-2027-2)-G0900218-20189102-3"}]}]}'></textarea>
 </div>
 <div class="cg-btn-group">
-<button class="cg-btn cg-btn-secondary cg-btn-small" id="cg-hziee-apply-json" style="flex: 1;">📥 应用清单</button>
+<button class="cg-btn cg-btn-secondary cg-btn-small" id="cg-hziee-import-file" style="flex: 1;">📂 导入文件</button>
+<button class="cg-btn cg-btn-secondary cg-btn-small" id="cg-hziee-apply-json" style="flex: 1;">📥 应用文本</button>
 <button class="cg-btn cg-btn-secondary cg-btn-small" id="cg-hziee-clear-json" style="flex: 1;">🧹 清空清单</button>
+</div>
+<div class="cg-btn-group">
+<select class="cg-input cg-filter-input" id="cg-hziee-scope" style="flex: 1.4; display: none;" title="选择执行全部课程或仅执行单门课程">
+<option value="-1">按顺序处理全部课程</option>
+</select>
 <button class="cg-btn cg-btn-secondary cg-btn-small" id="cg-hziee-reset-submit" style="flex: 1;">🔓 重置待核实</button>
 </div>
-<div class="cg-help-text" id="cg-hziee-summary">未导入 JSON 清单（启动时按上方队列课号匹配）</div>
+<div class="cg-help-text" id="cg-hziee-summary">未导入 JSON 清单（支持直接导入插件 courses.json / config.json）</div>
+<div class="cg-hziee-plan-list" id="cg-hziee-plan-list" style="display: none;"></div>
 </div>
 </details>
                 </div>
@@ -5741,6 +6101,68 @@ if (isNaN(scheduleTime.getTime()) || scheduleTime <= now) {
     }
     setScheduledStart(scheduleTime);
   }
+  function getHzieeChoiceBadgeClass(status) {
+    if (status === "已选" || status === "可选") return "cg-badge cg-badge-success";
+    if (status === "待核实" || status === "已跳过") return "cg-badge cg-badge-warning";
+    if (status === "已满" || status === "不可选" || status === "已拒选" || status === "未找到" || status === "课号重复") {
+      return "cg-badge cg-badge-danger";
+    }
+    return "cg-badge";
+  }
+  function renderHzieePlanHTML(plan) {
+    if (!plan || !plan.groups || plan.groups.length === 0) {
+      return '<div class="cg-empty-state">清单为空（courses 为空数组，启动时不会选课）</div>';
+    }
+    return plan.groups
+      .map((group, gIdx) => {
+        const isDimmed =
+          plan.kind === "items" &&
+          hzieeSelectedItemIndex >= 0 &&
+          hzieeSelectedItemIndex !== gIdx;
+        const groupClass = isDimmed
+          ? "cg-hziee-plan-group cg-hziee-plan-group-dim"
+          : "cg-hziee-plan-group";
+        const choicesHtml = group.choices
+          .map((choice) => {
+            const prefClass =
+              choice.index === 0
+                ? "cg-pref-badge cg-pref-badge-1"
+                : choice.index === 1
+                  ? "cg-pref-badge cg-pref-badge-2"
+                  : "cg-pref-badge cg-pref-badge-3";
+            const live = hzieeChoiceStatuses.get(choice.id);
+            const liveStatus = (live && live.status) || "待查找";
+            const liveName = choice.name || (live && live.name) || "";
+            const seatsText =
+              live && Number.isSafeInteger(live.remaining) && live.remaining >= 0
+                ? ` · 余${live.remaining}`
+                : "";
+            return `<div class="cg-hziee-choice-row">
+<div class="cg-hziee-choice-main">
+<div class="cg-hziee-choice-line">
+<span class="${prefClass}">${safeUIHtml(choice.label)}</span>
+${liveName ? `<span>${safeUIHtml(liveName)}</span>` : ""}
+</div>
+<div class="cg-hziee-choice-id">${safeUIHtml(choice.id)}</div>
+</div>
+<span class="${getHzieeChoiceBadgeClass(liveStatus)}">${safeUIHtml(liveStatus + seatsText)}</span>
+</div>`;
+          })
+          .join("");
+        const groupTitle =
+          plan.kind === "items"
+            ? `#${gIdx + 1} ${safeUIHtml(group.name)}`
+            : safeUIHtml(group.name);
+        return `<div class="${groupClass}">
+<div class="cg-hziee-plan-head">
+<span class="cg-hziee-plan-title">${groupTitle}</span>
+<span class="cg-badge">${safeUIHtml(group.category)}</span>
+</div>
+${choicesHtml}
+</div>`;
+      })
+      .join("");
+  }
   function syncHzieePanelState() {
     const mode = hzieeGetEffectiveMode();
     const badge = getPanelEl("cg-hziee-mode-badge");
@@ -5766,22 +6188,65 @@ if (isNaN(scheduleTime.getTime()) || scheduleTime <= now) {
     if (catSel && catSel.value !== hzieeSelectedCategory) {
       catSel.value = hzieeSelectedCategory;
     }
+    const keyInput = getPanelEl("cg-hziee-apikey");
+    if (keyInput && hzieeConfig.apiKey && keyInput.value !== hzieeConfig.apiKey) {
+      keyInput.value = hzieeConfig.apiKey;
+    }
     const modelInput = getPanelEl("cg-hziee-model");
     if (modelInput && modelInput.value !== hzieeConfig.model) {
       modelInput.value = hzieeConfig.model;
     }
+    const plan =
+      hzieeCourseConfig !== null ? hzieeBuildPlan(hzieeCourseConfig) : null;
+    const scopeSel = getPanelEl("cg-hziee-scope");
+    if (scopeSel) {
+      if (plan && plan.kind === "items" && plan.groups.length > 1) {
+        scopeSel.style.display = "";
+        const optionsHtml =
+          '<option value="-1">按顺序处理全部 ' +
+          plan.groups.length +
+          " 门</option>" +
+          plan.groups
+            .map(
+              (g, idx) =>
+                `<option value="${idx}">仅选 #${idx + 1} ${safeUIHtml(g.name)}（${safeUIHtml(g.category)}）</option>`,
+            )
+            .join("");
+        if (scopeSel.innerHTML !== optionsHtml) {
+          scopeSel.innerHTML = optionsHtml;
+        }
+        scopeSel.value = String(hzieeSelectedItemIndex);
+      } else {
+        scopeSel.style.display = "none";
+      }
+    }
     const summaryEl = getPanelEl("cg-hziee-summary");
     if (summaryEl) {
-      if (hzieeCourseConfig !== null) {
-        const items = hzieeReadCourseItems(hzieeCourseConfig);
-        if (items) {
-          summaryEl.textContent = `已导入多门课清单：共 ${items.length} 门课程${hzieeConfig.apiKey ? " · 已配置识别密钥" : " · 手填验证码"}`;
+      if (plan) {
+        const keyTip = hzieeConfig.apiKey ? " · 已配置识别密钥" : " · 手填验证码";
+        if (plan.kind === "items") {
+          const backupTip =
+            plan.backupCount > 0 ? `，含 ${plan.backupCount} 个备选志愿` : "";
+          const scopeTip =
+            hzieeSelectedItemIndex >= 0 && plan.groups[hzieeSelectedItemIndex]
+              ? ` · 仅选 #${hzieeSelectedItemIndex + 1}`
+              : "";
+          summaryEl.textContent = `已导入插件清单：共 ${plan.totalGroups} 门${backupTip}${scopeTip}${keyTip}`;
         } else {
-          const cfg = hzieeReadCourseConfig(hzieeCourseConfig);
-          summaryEl.textContent = `已导入志愿清单：${cfg.category || "当前页"}（${cfg.courses.length} 个志愿）${hzieeConfig.apiKey ? " · 已配置识别密钥" : " · 手填验证码"}`;
+          summaryEl.textContent = `已导入志愿清单：${(plan.groups[0] && plan.groups[0].category) || "当前页"}（${plan.totalChoices} 个志愿）${keyTip}`;
         }
       } else {
-        summaryEl.textContent = `未导入 JSON 清单（启动时按上方队列课号匹配${hzieeConfig.apiKey ? " · 已配置识别密钥" : " · 手填验证码"}）`;
+        summaryEl.textContent = `未导入 JSON 清单（支持直接导入插件 courses.json / config.json${hzieeConfig.apiKey ? " · 已配置识别密钥" : " · 手填验证码"}）`;
+      }
+    }
+    const planListEl = getPanelEl("cg-hziee-plan-list");
+    if (planListEl) {
+      if (plan) {
+        planListEl.style.display = "flex";
+        planListEl.innerHTML = renderHzieePlanHTML(plan);
+      } else {
+        planListEl.style.display = "none";
+        planListEl.innerHTML = "";
       }
     }
   }
@@ -6021,26 +6486,98 @@ const remainSec = Math.max(1, Math.ceil(cooldownRemainMs / 1000));
         hzieeConfig.model = val || "deepseek-flash";
       };
     }
+    const applyPluginJsonRaw = (raw, sourceLabel = "") => {
+      const result = hzieeImportPluginJson(raw, { autoSwitchMode: true });
+      const jsonEl = getPanelEl("cg-hziee-json");
+      const hzieeSectionEl = getPanelEl("cg-hziee-section");
+      if (hzieeSectionEl) hzieeSectionEl.open = true;
+      if (result.kind === "config") {
+        if (jsonEl) jsonEl.value = "";
+        addUILog(
+          "success",
+          `已导入插件识别配置${sourceLabel ? "（" + sourceLabel + "）" : ""}：模型 ${result.model}${result.hasApiKey ? " · 已加载密钥" : " · 未填写密钥"}`,
+          true,
+        );
+      } else {
+        if (jsonEl && typeof raw === "string") {
+          jsonEl.value = raw.trim();
+        }
+        const plan = result.plan;
+        const msg =
+          plan.kind === "items"
+            ? `已导入插件清单${sourceLabel ? "（" + sourceLabel + "）" : ""}：共 ${plan.totalGroups} 门${plan.backupCount > 0 ? "（含 " + plan.backupCount + " 个备选志愿）" : ""}`
+            : `已导入志愿清单${sourceLabel ? "（" + sourceLabel + "）" : ""}：${plan.totalChoices} 个志愿`;
+        addUILog("success", msg, true);
+      }
+      updateCourseList();
+      updateStatusDisplay();
+    };
+    const hzieeFileEl = getPanelEl("cg-hziee-file");
+    const openJsonFilePicker = () => {
+      if (hzieeFileEl && typeof hzieeFileEl.click === "function") {
+        hzieeFileEl.value = "";
+        hzieeFileEl.click();
+      }
+    };
+    const quickImportBtn = getPanelEl("cg-quick-import-json");
+    if (quickImportBtn) {
+      quickImportBtn.onclick = openJsonFilePicker;
+    }
+    const hzieeImportFileBtn = getPanelEl("cg-hziee-import-file");
+    if (hzieeImportFileBtn) {
+      hzieeImportFileBtn.onclick = openJsonFilePicker;
+    }
+    if (hzieeFileEl) {
+      hzieeFileEl.onchange = async () => {
+        const files = Array.from(hzieeFileEl.files || []);
+        if (!files.length) return;
+        for (const file of files) {
+          try {
+            const text =
+              typeof file.text === "function"
+                ? await file.text()
+                : await new Promise((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onload = () => resolve(String(reader.result || ""));
+                    reader.onerror = () => reject(new Error("读取文件失败"));
+                    reader.readAsText(file);
+                  });
+            applyPluginJsonRaw(text, file.name || "JSON");
+          } catch (error) {
+            addUILog(
+              "error",
+              `导入 ${file.name || "JSON"} 失败：` +
+                (error && error.message ? error.message : error),
+              true,
+            );
+          }
+        }
+      };
+    }
     const hzieeApplyJsonBtn = getPanelEl("cg-hziee-apply-json");
     if (hzieeApplyJsonBtn) {
       hzieeApplyJsonBtn.onclick = () => {
         const jsonEl = getPanelEl("cg-hziee-json");
         const raw = jsonEl ? String(jsonEl.value || "").trim() : "";
         if (!raw) {
-          addUILog("warning", "请先粘贴 HZIEE 课程清单 JSON", true);
+          addUILog("warning", "请先粘贴插件 JSON 或点击「导入文件」", true);
           return;
         }
         try {
-          hzieeApi.setCourseConfig(raw);
-          addUILog("success", "已加载 HZIEE 课程清单", true);
-          updateStatusDisplay();
+          applyPluginJsonRaw(raw);
         } catch (error) {
           addUILog(
             "error",
-            "HZIEE 清单校验失败：" + (error && error.message ? error.message : error),
+            "插件 JSON 校验失败：" + (error && error.message ? error.message : error),
             true,
           );
         }
+      };
+    }
+    const hzieeScopeEl = getPanelEl("cg-hziee-scope");
+    if (hzieeScopeEl) {
+      hzieeScopeEl.onchange = () => {
+        hzieeApi.setRunScope(hzieeScopeEl.value);
       };
     }
     const hzieeClearJsonBtn = getPanelEl("cg-hziee-clear-json");
@@ -6050,6 +6587,7 @@ const remainSec = Math.max(1, Math.ceil(cooldownRemainMs / 1000));
         const jsonEl = getPanelEl("cg-hziee-json");
         if (jsonEl) jsonEl.value = "";
         addUILog("info", "已清空导入的 HZIEE 清单", true);
+        updateCourseList();
         updateStatusDisplay();
       };
     }
@@ -6061,8 +6599,14 @@ const remainSec = Math.max(1, Math.ceil(cooldownRemainMs / 1000));
       };
     }
     const hzieeSectionEl = getPanelEl("cg-hziee-section");
-    if (hzieeSectionEl && hzieeGetEffectiveMode() === "hziee") {
+    if (hzieeSectionEl && (hzieeGetEffectiveMode() === "hziee" || hzieeCourseConfig !== null)) {
       hzieeSectionEl.open = true;
+    }
+    const hzieeJsonInitEl = getPanelEl("cg-hziee-json");
+    if (hzieeJsonInitEl && !hzieeJsonInitEl.value && hzieeCourseConfig !== null) {
+      try {
+        hzieeJsonInitEl.value = JSON.stringify(hzieeCourseConfig, null, 2);
+      } catch (e) {}
     }
     syncHzieePanelState();
     // 停止抢课
@@ -6140,6 +6684,18 @@ syncEditingDraftFromInputs(true);
 lastRenderedCoursesSig = serializeCourseList(TARGET_COURSES);
 lastRenderedGlobalSig = serializeGlobalFilters();
 const countBadge = getPanelEl("cg-course-count-badge");
+if (TARGET_COURSES.length === 0 && hzieeCourseConfig !== null) {
+const plan = hzieeBuildPlan(hzieeCourseConfig);
+if (countBadge) {
+countBadge.textContent =
+plan && plan.kind === "items"
+? `${plan.totalGroups} 门 · JSON`
+: `${plan ? plan.totalChoices : 0} 志愿 · JSON`;
+      }
+list.className = "cg-course-list";
+list.innerHTML = renderHzieePlanHTML(plan);
+      return;
+    }
 if (countBadge) {
 countBadge.textContent = `${TARGET_COURSES.length} 门`;
     }
@@ -6648,7 +7204,14 @@ const attemptsEl = getPanelEl("cg-metric-attempts");
 const activeEl = getPanelEl("cg-metric-active");
 const selectedEl = getPanelEl("cg-metric-selected");
 const displayedActive = isRunning ? activeCourses.size : 0;
-const totalConfigured = TARGET_COURSES.length;
+const hzieePlanForMetrics =
+hzieeCourseConfig !== null ? hzieeBuildPlan(hzieeCourseConfig) : null;
+const totalConfigured =
+TARGET_COURSES.length > 0
+? TARGET_COURSES.length
+: hzieePlanForMetrics
+? hzieePlanForMetrics.totalGroups
+: 0;
 const progressTotal = Math.max(
 totalConfigured,
 selectedCourses.size + displayedActive,
