@@ -1820,6 +1820,10 @@
 
   // 开始抢课
   function startGrabbing(customCourses = null) {
+    if (hzieeGetEffectiveMode() === "hziee") {
+      return hzieeStartFromGrab(customCourses);
+    }
+
     if (isRunning) {
       log("抢课脚本已在运行中！", "warning");
       return;
@@ -1949,6 +1953,10 @@
 
   // 停止抢课
   function stopGrabbing() {
+    if (hzieeRunning && hzieeAbortController) {
+      hzieeStopInternal("已停止自动操作，请在当前页面手动选课");
+    }
+
     if (!isRunning) {
       log("抢课脚本未运行", "info");
       return;
@@ -1967,6 +1975,1749 @@
 
     log("⏹️ 抢课脚本已停止", "warning");
   }
+
+  // ========== HZIEE（Element UI）选课适配引擎 ==========
+  // 适配范围：体育课选课 / 公选课选课（校公选课、英语选修课、创新创业教育实践课程）/ 本专业选课
+  // 特性：跨页翻页查找、公选课标签与站内菜单切换、多志愿顺延、DeepSeek 验证码自动识别与重试、
+  //       提交前暂缺恢复复核、单次提交保护与人工随时接管保护。
+  const HZIEE_DEEPSEEK_ENDPOINT = "https://api.deepseek.com/chat/completions";
+  const HZIEE_CAPTCHA_ATTEMPTS = 3;
+  const HZIEE_CAPTCHA_RETRY_DELAYS_MS = [200, 500];
+  const HZIEE_CAPTCHA_REQUEST_TIMEOUT_MS = 20000;
+  const HZIEE_FULL_ID_REGEX = /^\(\d{4}-\d{4}-\d\)-[A-Za-z0-9]+-[A-Za-z0-9]+-\d+$/;
+  const HZIEE_PUBLIC_CATEGORIES = [
+    "校公选课",
+    "英语选修课",
+    "创新创业教育实践课程",
+  ];
+  const HZIEE_ALL_CATEGORIES = [
+    "本专业选课",
+    "体育课选课",
+    ...HZIEE_PUBLIC_CATEGORIES,
+  ];
+  const HZIEE_ITEM_CATEGORY_ORDER = [
+    "体育课选课",
+    "校公选课",
+    "创新创业教育实践课程",
+    "英语选修课",
+    "本专业选课",
+  ];
+
+  let hzieeModeOverride = "auto"; // "auto" | "zhengfang" | "hziee"
+  let hzieeSelectedCategory = "";
+  let hzieeCourseConfig = null; // 可导入 { items } / { category, courses } / [id...]
+  let hzieeRunning = false;
+  let hzieeSubmitted = false;
+  let hzieePendingCourse = null;
+  let hzieeProgress = null;
+  let hzieeExpectedUrl = null;
+  let hzieeAbortController = null;
+  let hzieeLastRunPromise = null;
+  const hzieeConfig = {
+    apiKey: "",
+    model: "deepseek-flash",
+    endpoint: HZIEE_DEEPSEEK_ENDPOINT,
+    solveCaptcha: null,
+  };
+  const hzieeTimings = {
+    tickMs: 100,
+    tableMaxTicks: 100,
+    menuMaxTicks: 30,
+    captchaMaxTicks: 80,
+    targetTimeoutMs: 2500,
+    resultTimeoutMs: 5000,
+    captchaTimeoutMs: HZIEE_CAPTCHA_REQUEST_TIMEOUT_MS,
+    captchaRetryDelaysMs: HZIEE_CAPTCHA_RETRY_DELAYS_MS.slice(),
+  };
+
+  function hzieeIsSupportedUrl(href) {
+    const urlStr = String(href || "");
+    return /\/selection\/student\/course-selection\/(pe|public|major)(?:[?#].*)?$/.test(
+      urlStr,
+    );
+  }
+
+  function hzieeDetectAdapterMode() {
+    try {
+      const href =
+        typeof location !== "undefined" && location && location.href
+          ? location.href
+          : "";
+      if (hzieeIsSupportedUrl(href)) {
+        return "hziee";
+      }
+      if (typeof document !== "undefined" && document && typeof document.querySelector === "function") {
+        const hasActionBar = Boolean(document.querySelector(".course-action-bar"));
+        const hasElTable = Boolean(document.querySelector("table.el-table__body"));
+        const hasSelectBtn = Boolean(
+          document.querySelector(".course-action-bar button.select-course-button"),
+        );
+        if (hasActionBar && (hasElTable || hasSelectBtn)) {
+          return "hziee";
+        }
+      }
+    } catch (e) {
+      // 忽略检测异常，回退默认正方模式
+    }
+    return "zhengfang";
+  }
+
+  function hzieeGetEffectiveMode() {
+    if (hzieeModeOverride === "hziee" || hzieeModeOverride === "zhengfang") {
+      return hzieeModeOverride;
+    }
+    return hzieeDetectAdapterMode();
+  }
+
+  function hzieeSetMode(mode) {
+    const normalized = String(mode || "auto").trim().toLowerCase();
+    if (!["auto", "zhengfang", "hziee"].includes(normalized)) {
+      log("⚠️ 适配模式仅支持 auto / zhengfang / hziee", "warning");
+      return false;
+    }
+    hzieeModeOverride = normalized;
+    if (typeof syncHzieePanelState === "function") {
+      syncHzieePanelState();
+    }
+    return true;
+  }
+
+  function hzieeSleep(ms, signal) {
+    return new Promise((resolve, reject) => {
+      if (signal && signal.aborted) {
+        return reject(signal.reason || new Error("已停止自动操作"));
+      }
+      const onAbort = () => {
+        clearTimeout(timer);
+        reject(signal.reason || new Error("已停止自动操作"));
+      };
+      const timer = setTimeout(() => {
+        if (signal && typeof signal.removeEventListener === "function") {
+          signal.removeEventListener("abort", onAbort);
+        }
+        resolve();
+      }, ms);
+      if (signal && typeof signal.addEventListener === "function") {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    });
+  }
+
+  function hzieeThrowIfAborted(signal) {
+    if (!signal || !signal.aborted) return;
+    if (typeof signal.throwIfAborted === "function") {
+      signal.throwIfAborted();
+    }
+    throw signal.reason || new Error("已停止自动操作，请在当前页面手动选课");
+  }
+
+  function hzieeParseCaptchaCode(value) {
+    if (Array.isArray(value)) {
+      value = value
+        .map((part) =>
+          typeof part === "string"
+            ? part
+            : part && typeof part.text === "string"
+              ? part.text
+              : "",
+        )
+        .join("");
+    }
+    if (typeof value !== "string") return "";
+    const text = value
+      .trim()
+      .replace(/^```[a-zA-Z0-9_-]*\s*/, "")
+      .replace(/\s*```$/, "")
+      .trim();
+    const digits = text.match(/(?:^|\D)(\d{4})(?=\D|$)/);
+    if (digits) return digits[1];
+    const alnum = text.match(/(?:^|[^A-Za-z0-9])([A-Za-z0-9]{4})(?![A-Za-z0-9])/);
+    if (alnum) return alnum[1];
+    const compact = text.replace(/[^A-Za-z0-9]/g, "");
+    return compact.length === 4 ? compact : "";
+  }
+
+  function hzieeReadDeepSeekContent(data) {
+    if (!data || !Array.isArray(data.choices) || !data.choices[0]) return "";
+    const content = data.choices[0].message && data.choices[0].message.content;
+    if (typeof content === "string") return content;
+    if (Array.isArray(content)) {
+      return content
+        .map((part) =>
+          typeof part === "string"
+            ? part
+            : part && typeof part.text === "string"
+              ? part.text
+              : "",
+        )
+        .join("");
+    }
+    return "";
+  }
+
+  function hzieeBuildDeepSeekPayload(model, imageDataUrl, retry = false) {
+    const prompt = retry
+      ? "这是一张 4 位数字验证码图片，请仔细逐位辨认，忽略干扰线和噪点，从左到右读出四个数字。只输出四个数字，不要输出任何其他文字。"
+      : "这是一张 4 位数字验证码图片，忽略干扰线和噪点，从左到右读出四个数字。只输出四个数字，不要输出解释、空格、标点或 Markdown。";
+    return {
+      model:
+        typeof model === "string" && model.trim()
+          ? model.trim()
+          : "deepseek-flash",
+      messages: [
+        {
+          role: "user",
+          content: [
+            { type: "text", text: prompt },
+            { type: "image_url", image_url: { url: imageDataUrl, detail: "high" } },
+          ],
+        },
+      ],
+      thinking: { type: "disabled" },
+      temperature: 0,
+      max_tokens: 32,
+      stream: false,
+    };
+  }
+
+  function hzieeIsSupportedCaptchaDataUrl(value) {
+    return (
+      typeof value === "string" &&
+      /^data:image\/(?:png|jpe?g|gif|webp);base64,[A-Za-z0-9+/=\s]+$/i.test(value)
+    );
+  }
+
+  function hzieeCaptchaError(message, reason, retryable = false) {
+    const error = new Error(message);
+    error.reason = reason;
+    error.retryable = retryable;
+    return error;
+  }
+
+  function hzieeCaptchaFailureLabel(reason) {
+    return (
+      {
+        timeout: "识别超时",
+        network: "网络异常",
+        "rate-limit": "接口繁忙",
+        server: "接口暂时不可用",
+        auth: "请检查识别配置",
+        config: "请检查识别配置",
+        "invalid-code": "未返回有效验证码",
+        response: "返回内容异常",
+        http: "接口请求失败",
+      }[reason] || ""
+    );
+  }
+
+  async function hzieeUpscaleCaptchaDataUrl(imageDataUrl, scale = 3) {
+    try {
+      if (
+        typeof OffscreenCanvas === "function" &&
+        typeof createImageBitmap === "function" &&
+        typeof atob === "function" &&
+        typeof btoa === "function"
+      ) {
+        const match = /^data:(image\/[a-z0-9.+-]+);base64,([\s\S]+)$/i.exec(
+          imageDataUrl,
+        );
+        if (!match) return imageDataUrl;
+        const binary = atob(match[2].replace(/\s+/g, ""));
+        const bytes = new Uint8Array(binary.length);
+        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+        const bitmap = await createImageBitmap(
+          new Blob([bytes], { type: match[1] }),
+        );
+        const canvas = new OffscreenCanvas(
+          bitmap.width * scale,
+          bitmap.height * scale,
+        );
+        const context = canvas.getContext("2d");
+        if (!context) return imageDataUrl;
+        context.imageSmoothingEnabled = false;
+        context.drawImage(bitmap, 0, 0, canvas.width, canvas.height);
+        if (typeof bitmap.close === "function") bitmap.close();
+        const png = await canvas.convertToBlob({ type: "image/png" });
+        const out = new Uint8Array(await png.arrayBuffer());
+        let text = "";
+        for (let i = 0; i < out.length; i += 0x8000) {
+          text += String.fromCharCode(...out.subarray(i, i + 0x8000));
+        }
+        return "data:image/png;base64," + btoa(text);
+      }
+      if (
+        typeof Image === "function" &&
+        typeof document !== "undefined" &&
+        typeof document.createElement === "function"
+      ) {
+        return await new Promise((resolve) => {
+          const img = new Image();
+          img.onload = () => {
+            try {
+              const canvas = document.createElement("canvas");
+              canvas.width = img.width * scale;
+              canvas.height = img.height * scale;
+              const ctx = canvas.getContext && canvas.getContext("2d");
+              if (!ctx || typeof canvas.toDataURL !== "function") {
+                resolve(imageDataUrl);
+                return;
+              }
+              ctx.imageSmoothingEnabled = false;
+              ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+              resolve(canvas.toDataURL("image/png"));
+            } catch (e) {
+              resolve(imageDataUrl);
+            }
+          };
+          img.onerror = () => resolve(imageDataUrl);
+          img.src = imageDataUrl;
+        });
+      }
+    } catch (e) {
+      // 不支持放大或转换失败时沿用原图
+    }
+    return imageDataUrl;
+  }
+
+  async function hzieeRequestCaptchaCode(
+    { apiKey, model, endpoint },
+    image,
+    retryAttempt,
+    outerSignal,
+  ) {
+    if (typeof fetch !== "function") {
+      throw hzieeCaptchaError("当前环境不支持 fetch 请求", "network", false);
+    }
+    hzieeThrowIfAborted(outerSignal);
+    const controller =
+      typeof AbortController === "function" ? new AbortController() : null;
+    let timedOut = false;
+    const onOuterAbort = () => {
+      if (controller) controller.abort(outerSignal.reason);
+    };
+    if (outerSignal && typeof outerSignal.addEventListener === "function") {
+      outerSignal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+    const timer = setTimeout(() => {
+      timedOut = true;
+      if (controller) controller.abort();
+    }, hzieeTimings.captchaTimeoutMs);
+    try {
+      let response;
+      try {
+        response = await fetch(endpoint || HZIEE_DEEPSEEK_ENDPOINT, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: "Bearer " + apiKey,
+          },
+          body: JSON.stringify(
+            hzieeBuildDeepSeekPayload(model, image, retryAttempt),
+          ),
+          signal: controller ? controller.signal : undefined,
+        });
+      } catch (error) {
+        hzieeThrowIfAborted(outerSignal);
+        if (timedOut || (controller && controller.signal.aborted)) {
+          throw hzieeCaptchaError(
+            "连接 DeepSeek 超时：请检查网络后重试",
+            "timeout",
+            true,
+          );
+        }
+        throw hzieeCaptchaError(
+          "连接 DeepSeek 失败：" + (error && error.message ? error.message : error),
+          "network",
+          true,
+        );
+      }
+      let raw;
+      try {
+        raw = await response.text();
+      } catch (error) {
+        hzieeThrowIfAborted(outerSignal);
+        if (timedOut || (controller && controller.signal.aborted)) {
+          throw hzieeCaptchaError(
+            "读取 DeepSeek 响应超时：请检查网络后重试",
+            "timeout",
+            true,
+          );
+        }
+        throw hzieeCaptchaError(
+          "读取 DeepSeek 响应失败：" + (error && error.message ? error.message : error),
+          "network",
+          true,
+        );
+      }
+      let data = null;
+      try {
+        data = JSON.parse(raw);
+      } catch (e) {}
+      if (!response.ok) {
+        const status = response.status;
+        const reason =
+          status === 429
+            ? "rate-limit"
+            : status === 401 || status === 403
+              ? "auth"
+              : status >= 500
+                ? "server"
+                : "http";
+        const retryable =
+          status === 429 || status >= 500 || status === 408 || status === 425;
+        throw hzieeCaptchaError(
+          "DeepSeek API 请求失败（HTTP " + status + "）",
+          reason,
+          retryable,
+        );
+      }
+      if (!data) {
+        throw hzieeCaptchaError("DeepSeek 返回了无法解析的响应", "response", true);
+      }
+      const code = hzieeParseCaptchaCode(hzieeReadDeepSeekContent(data));
+      if (!code) {
+        throw hzieeCaptchaError("DeepSeek 未返回有效的 4 位验证码", "invalid-code", true);
+      }
+      return code;
+    } finally {
+      clearTimeout(timer);
+      if (outerSignal && typeof outerSignal.removeEventListener === "function") {
+        outerSignal.removeEventListener("abort", onOuterAbort);
+      }
+    }
+  }
+
+  async function hzieeRecognizeCaptcha(image, runtimeConfig = null, signal = null) {
+    if (!hzieeIsSupportedCaptchaDataUrl(image)) {
+      throw hzieeCaptchaError("验证码图片不是受支持的图片 data URL", "config");
+    }
+    const cfg = runtimeConfig || hzieeConfig;
+    const apiKey = typeof cfg.apiKey === "string" ? cfg.apiKey.trim() : "";
+    if (!apiKey) {
+      throw hzieeCaptchaError(
+        "未配置 DeepSeek apiKey；可填写 apiKey 或手动输入验证码",
+        "config",
+      );
+    }
+    const model =
+      typeof cfg.model === "string" && cfg.model.trim()
+        ? cfg.model.trim()
+        : "deepseek-flash";
+    const endpoint =
+      typeof cfg.endpoint === "string" && cfg.endpoint.trim()
+        ? cfg.endpoint.trim()
+        : HZIEE_DEEPSEEK_ENDPOINT;
+
+    let enlarged;
+    let lastError;
+    for (let attempt = 0; attempt < HZIEE_CAPTCHA_ATTEMPTS; attempt++) {
+      hzieeThrowIfAborted(signal);
+      let attemptImage = image;
+      if (attempt > 0) {
+        if (enlarged === undefined) {
+          enlarged = await hzieeUpscaleCaptchaDataUrl(image);
+        }
+        attemptImage = enlarged;
+      }
+      try {
+        return await hzieeRequestCaptchaCode(
+          { apiKey, model, endpoint },
+          attemptImage,
+          attempt > 0,
+          signal,
+        );
+      } catch (error) {
+        hzieeThrowIfAborted(signal);
+        lastError = error;
+        if (!error || !error.retryable || attempt === HZIEE_CAPTCHA_ATTEMPTS - 1) {
+          throw error;
+        }
+        const delayMs =
+          hzieeTimings.captchaRetryDelaysMs[attempt] ??
+          hzieeTimings.captchaRetryDelaysMs[
+            hzieeTimings.captchaRetryDelaysMs.length - 1
+          ] ??
+          500;
+        await hzieeSleep(delayMs, signal);
+      }
+    }
+    throw lastError;
+  }
+
+  function hzieeCheckList(list) {
+    if (!Array.isArray(list)) {
+      throw new Error("课程清单必须是 JSON 数组");
+    }
+    const seen = new Set();
+    for (let i = 0; i < list.length; i++) {
+      const id = list[i];
+      if (typeof id !== "string" || !HZIEE_FULL_ID_REGEX.test(id)) {
+        throw new Error("第 " + (i + 1) + " 项需要完整选课课号");
+      }
+      if (id.split(")")[0] !== list[0].split(")")[0]) {
+        throw new Error("清单包含不同学期的课程");
+      }
+      if (seen.has(id)) {
+        throw new Error("课号重复 " + id);
+      }
+      seen.add(id);
+    }
+    return list;
+  }
+
+  function hzieeReadCourseConfig(config) {
+    const legacy = Array.isArray(config);
+    if (!legacy && !HZIEE_ALL_CATEGORIES.includes(config && config.category)) {
+      throw new Error(
+        "选课类别 category 请选择 " + HZIEE_ALL_CATEGORIES.join("、"),
+      );
+    }
+    const courses = hzieeCheckList(legacy ? config : config.courses);
+    if (courses.length > 3) {
+      throw new Error("同一类别最多填写三个志愿");
+    }
+    return { category: legacy ? "" : config.category, courses };
+  }
+
+  function hzieeReadCourseItems(config) {
+    if (!config || typeof config !== "object" || !Object.prototype.hasOwnProperty.call(config, "items")) {
+      return null;
+    }
+    const items = config.items;
+    if (
+      !Array.isArray(items) ||
+      !items.length ||
+      "category" in config ||
+      "courses" in config
+    ) {
+      throw new Error("独立课程清单请单独填写非空的 items 数组");
+    }
+    const groups = items.map((item) => {
+      const alternatives =
+        item && item.alternatives !== undefined ? item.alternatives : [];
+      if (!Array.isArray(alternatives)) {
+        throw new Error("备选志愿 alternatives 必须是数组");
+      }
+      const choices = [item, ...alternatives];
+      for (const choice of choices) {
+        if (typeof (choice && choice.name) !== "string" || !choice.name.trim()) {
+          throw new Error("请填写课程名称");
+        }
+        if (choice.category !== undefined && choice.category !== item.category) {
+          throw new Error("志愿类别不一致");
+        }
+      }
+      const group = hzieeReadCourseConfig({
+        category: item.category,
+        courses: choices.map((choice) => choice.id),
+      });
+      return {
+        ...group,
+        id: item.id,
+        name: choices.map((choice) => choice.name).join(" → "),
+      };
+    });
+    hzieeCheckList(groups.flatMap((group) => group.courses));
+    return groups.sort(
+      (a, b) =>
+        HZIEE_ITEM_CATEGORY_ORDER.indexOf(a.category) -
+        HZIEE_ITEM_CATEGORY_ORDER.indexOf(b.category),
+    );
+  }
+
+  function hzieeCategoryRoute(category) {
+    return category === "本专业选课"
+      ? "major"
+      : category === "体育课选课"
+        ? "pe"
+        : "public";
+  }
+
+  function hzieePreferenceLabel(index) {
+    return ["第一志愿", "第二志愿", "第三志愿"][index] || `第${index + 1}志愿`;
+  }
+
+  function hzieeOne(selector) {
+    const elements = document.querySelectorAll(selector);
+    if (elements.length !== 1) {
+      throw new Error("页面控件缺失或重复 " + selector);
+    }
+    return elements[0];
+  }
+
+  function hzieePublicTabElements() {
+    return document.querySelectorAll(
+      '[role="tab"], .el-tabs__item, .tab-item, .course-tab, .tab',
+    );
+  }
+
+  function hzieePublicTabs() {
+    const tabs = new Map();
+    const active = [];
+    for (const tab of hzieePublicTabElements()) {
+      const label = (tab.textContent || "").trim();
+      if (!HZIEE_PUBLIC_CATEGORIES.includes(label)) continue;
+      if (tabs.has(label)) {
+        throw new Error("公选课标签重复，请检查页面");
+      }
+      tabs.set(label, tab);
+      if (
+        typeof tab.matches === "function" &&
+        tab.matches('[aria-selected="true"], .is-active, .active')
+      ) {
+        active.push(label);
+      }
+    }
+    if (active.length !== 1) {
+      throw new Error("无法确认当前公选课标签，请检查页面");
+    }
+    return { tabs, current: active[0] };
+  }
+
+  function hzieeTableLoading() {
+    const masks = Array.from(document.querySelectorAll(".el-loading-mask"));
+    return masks.some((mask) => {
+      if (typeof getComputedStyle === "function") {
+        return getComputedStyle(mask).display !== "none";
+      }
+      return !(mask.style && mask.style.display === "none");
+    });
+  }
+
+  async function hzieeWaitForTable(before, signal, ready) {
+    for (let i = 0; i < hzieeTimings.tableMaxTicks; i++) {
+      await hzieeSleep(hzieeTimings.tickMs, signal);
+      hzieeThrowIfAborted(signal);
+      const first = document.querySelector(
+        "table.el-table__body input[type=radio]",
+      );
+      if (first && first.value !== before && !hzieeTableLoading() && ready()) {
+        return;
+      }
+    }
+    throw new Error("等待课程表更新超时，请检查页面");
+  }
+
+  async function hzieeFindCourseMenu(url, label, signal) {
+    const selector = 'a[href], [role="menuitem"], .el-menu-item, .menu-item, button';
+    for (let i = 0; i < hzieeTimings.menuMaxTicks; i++) {
+      hzieeThrowIfAborted(signal);
+      const targets = new Set();
+      for (const node of document.querySelectorAll(selector)) {
+        const link =
+          (typeof node.closest === "function" && node.closest("a[href]")) ||
+          (typeof node.querySelector === "function" &&
+            node.querySelector("a[href]"));
+        if (
+          link
+            ? link.href !== url || (link.target && link.target !== "_self")
+            : (node.textContent || "").trim() !== label
+        ) {
+          continue;
+        }
+        const target = link || node;
+        const isDisabled =
+          typeof target.closest === "function" &&
+          Boolean(
+            target.closest(
+              ':disabled, [hidden], [aria-disabled="true"], .is-disabled',
+            ),
+          );
+        if (!isDisabled) {
+          targets.add(target);
+        }
+      }
+      if (targets.size > 1) {
+        throw new Error("菜单「" + label + "」重复，请手动检查");
+      }
+      if (targets.size === 1) {
+        return Array.from(targets)[0];
+      }
+      await hzieeSleep(hzieeTimings.tickMs, signal);
+    }
+    throw new Error("找不到可用的菜单「" + label + "」，请手动检查");
+  }
+
+  async function hzieeOpenCourseMenu(category, signal) {
+    const route = hzieeCategoryRoute(category);
+    const url = new URL(route, location.href).href;
+    const label = route === "public" ? "公选课选课" : category;
+    const ready = () =>
+      location.href === url &&
+      Boolean(document.querySelector(".course-action-bar")) &&
+      (route !== "public" ||
+        Array.from(hzieePublicTabElements()).some((tab) =>
+          HZIEE_PUBLIC_CATEGORIES.includes((tab.textContent || "").trim()),
+        ));
+    const firstId = () => {
+      const radio = document.querySelector(
+        "table.el-table__body input[type=radio]",
+      );
+      return radio ? radio.value : undefined;
+    };
+    if (location.href === url) {
+      if (!firstId() || hzieeTableLoading() || !ready()) {
+        await hzieeWaitForTable(undefined, signal, ready);
+      }
+      return;
+    }
+    const menu = await hzieeFindCourseMenu(url, label, signal);
+    hzieeThrowIfAborted(signal);
+    const before = firstId();
+    log("切换到「" + label + "」", "info");
+    hzieeExpectedUrl = url;
+    const preventReload = (event) => {
+      if (
+        event &&
+        event.target === menu &&
+        typeof menu.matches === "function" &&
+        menu.matches("a[href]") &&
+        typeof event.preventDefault === "function"
+      ) {
+        event.preventDefault();
+      }
+    };
+    try {
+      if (typeof window.addEventListener === "function") {
+        window.addEventListener("click", preventReload, { once: true });
+      }
+      menu.click();
+      await hzieeWaitForTable(before, signal, ready);
+    } finally {
+      if (typeof window.removeEventListener === "function") {
+        window.removeEventListener("click", preventReload);
+      }
+      hzieeExpectedUrl = null;
+    }
+  }
+
+  async function hzieeSelectCategory(category, signal) {
+    if (!category) return;
+    const route = hzieeCategoryRoute(category);
+    if (!location.pathname.endsWith("/" + route)) {
+      throw new Error(
+        "请先打开「" + (route === "public" ? "公选课选课" : category) + "」页面",
+      );
+    }
+    if (route !== "public") return;
+    if (hzieeTableLoading()) {
+      throw new Error("课程表正在加载，请稍后再试");
+    }
+    const { tabs, current } = hzieePublicTabs();
+    if (current === category) return;
+    const tab = tabs.get(category);
+    const tabDisabled =
+      !tab ||
+      (typeof tab.matches === "function" &&
+        tab.matches(':disabled, [aria-disabled="true"], .is-disabled'));
+    if (tabDisabled) {
+      throw new Error("找不到可用的公选课标签「" + category + "」");
+    }
+    hzieePendingCourse = null;
+    const radio = document.querySelector("table.el-table__body input[type=radio]");
+    const before = radio ? radio.value : undefined;
+    log("切换到「" + category + "」", "info");
+    tab.click();
+    await hzieeWaitForTable(before, signal, () => hzieePublicTabs().current === category);
+  }
+
+  function hzieeCurrentPage() {
+    const n = Number(hzieeOne(".el-pager .is-active").textContent);
+    if (!Number.isSafeInteger(n) || n < 1) {
+      throw new Error("无法确认页码");
+    }
+    return n;
+  }
+
+  function hzieeReadCourses() {
+    const page = hzieeCurrentPage();
+    const headerRow = hzieeOne("table.el-table__header tr");
+    const headers = Array.from(headerRow.cells || headerRow.querySelectorAll("th, td")).map(
+      (cell) => (cell.textContent || "").trim(),
+    );
+    const body = hzieeOne("table.el-table__body");
+    const rows = Array.from(body.rows || body.querySelectorAll("tr"));
+    if (!rows.length) {
+      throw new Error("没有可核对的课程，请检查筛选条件");
+    }
+    return rows.map((row) => {
+      const cells = Array.from(row.cells || row.querySelectorAll("td"));
+      const value = (name) => {
+        const idx = headers.indexOf(name);
+        const cell = idx >= 0 ? cells[idx] : null;
+        if (!cell) throw new Error("缺少列 " + name);
+        return (cell.textContent || "").trim();
+      };
+      const id = value("选课课号");
+      const radio = row.querySelector("input[type=radio]");
+      if (!id || !radio || radio.value !== id) {
+        throw new Error("表格与单选按钮的课号不一致");
+      }
+      const name = value("课程名称");
+      const remaining = value("余量");
+      const detail = [name, value("授课教师"), value("上课时间"), id].join("\n");
+      return {
+        id,
+        page,
+        name,
+        detail,
+        radio,
+        disabled: Boolean(radio.disabled),
+        status: value("选课状态"),
+        remaining: remaining === "" ? NaN : Number(remaining),
+      };
+    });
+  }
+
+  function hzieeCourseById(id, offerings) {
+    const matches = offerings.filter((row) => row.id === id);
+    if (!matches.length) throw new Error("表格中缺少课号 " + id);
+    if (matches.length !== 1) throw new Error("表格中课号不唯一 " + id);
+    return matches[0];
+  }
+
+  function hzieeAvailable(row) {
+    return (
+      row.status === "未选" &&
+      row.disabled === false &&
+      Number.isSafeInteger(row.remaining) &&
+      row.remaining > 0
+    );
+  }
+
+  function hzieeFirstAvailable(list, offerings, start = 0) {
+    const targets = hzieeCheckList(list).map((id) => hzieeCourseById(id, offerings));
+    if (targets.some((row) => row.status === "已选")) return;
+    return targets.slice(start).find(hzieeAvailable);
+  }
+
+  function hzieeVerifyPageContext({ url, term, category }) {
+    if (
+      location.href !== url ||
+      !(hzieeOne(".course-action-bar").textContent || "").includes(term)
+    ) {
+      throw new Error("页面或学期已改变");
+    }
+    if (
+      HZIEE_PUBLIC_CATEGORIES.includes(category) &&
+      hzieePublicTabs().current !== category
+    ) {
+      throw new Error("公选课类别已变化，请重新核对课程");
+    }
+  }
+
+  function hzieeVerifyPage(target) {
+    hzieeVerifyPageContext(target);
+    if (hzieeTableLoading()) {
+      throw new Error("课程表正在加载，请稍后再试");
+    }
+  }
+
+  async function hzieeStepPage(direction, context) {
+    const original = hzieeCurrentPage();
+    const before = hzieeReadCourses()[0].id;
+    const button = hzieeOne(
+      direction > 0 ? ".el-pagination .btn-next" : ".el-pagination .btn-prev",
+    );
+    if (button.disabled) {
+      throw new Error("无法切换页码，请检查筛选条件");
+    }
+    log("正在切换到第 " + (original + direction) + " 页", "info");
+    button.click();
+    await hzieeWaitForTable(before, context.signal, () => {
+      hzieeVerifyPage(context);
+      return hzieeCurrentPage() === original + direction;
+    });
+  }
+
+  async function hzieeFindCourse(list, context, start) {
+    while (hzieeCurrentPage() > 1) {
+      await hzieeStepPage(-1, context);
+    }
+    const found = [];
+    while (true) {
+      found.push(...hzieeReadCourses().filter((row) => list.includes(row.id)));
+      const complete =
+        list.every((id) => found.some((row) => row.id === id)) ||
+        hzieeOne(".el-pagination .btn-next").disabled;
+      if (complete) break;
+      await hzieeStepPage(1, context);
+    }
+    const target = hzieeFirstAvailable(list, found, start);
+    if (!target) {
+      return { selected: found.find((row) => row.status === "已选") };
+    }
+    while (hzieeCurrentPage() > target.page) {
+      await hzieeStepPage(-1, context);
+    }
+    return { match: target };
+  }
+
+  function hzieeInspectTarget(target, { requireChecked = false } = {}) {
+    hzieeVerifyPageContext(target);
+    if (hzieeTableLoading()) {
+      return {
+        transient: true,
+        reason: "loading",
+        error: "课程表正在加载，请稍后再试",
+      };
+    }
+    const page = hzieeCurrentPage();
+    if (page !== target.page) {
+      throw new Error(
+        "提交前复核时页码已变化（当前第 " +
+          page +
+          " 页，目标在第 " +
+          target.page +
+          " 页）",
+      );
+    }
+    const bodies = document.querySelectorAll("table.el-table__body");
+    if (bodies.length > 1) {
+      throw new Error("页面控件缺失或重复 table.el-table__body");
+    }
+    const bodyRows = bodies[0]
+      ? Array.from(bodies[0].rows || bodies[0].querySelectorAll("tr"))
+      : [];
+    if (!bodies.length || !bodyRows.length) {
+      return {
+        transient: true,
+        reason: "empty",
+        error: "提交前复核时第 " + page + " 页没有可核对的课程，请检查页面",
+      };
+    }
+    const rows = hzieeReadCourses();
+    const selected = rows.find(
+      (row) => target.list.includes(row.id) && row.status === "已选",
+    );
+    if (selected) {
+      selectedCourses.add(selected.id);
+      activeCourses.delete(selected.id);
+      throw new Error("清单中有课程已选，请核实结果");
+    }
+    const matches = rows.filter((row) => row.id === target.id);
+    if (!matches.length) {
+      return {
+        transient: true,
+        reason: "missing",
+        error: "提交前复核时第 " + page + " 页表格中缺少课号 " + target.id,
+      };
+    }
+    if (matches.length !== 1) {
+      throw new Error("表格中课号不唯一 " + target.id);
+    }
+    const row = matches[0];
+    if (row.detail !== target.detail || row.page !== target.page) {
+      throw new Error("目标教学班已变化");
+    }
+    if (!hzieeAvailable(row)) {
+      log(target.label + "已不可选", "warning", target.id);
+      return { transient: false, row: null };
+    }
+    if (requireChecked && !row.radio.checked) {
+      throw new Error("目标课程勾选状态已变化，请核对后手动选课");
+    }
+    return { transient: false, row };
+  }
+
+  function hzieeVerifyTarget(target, options) {
+    const result = hzieeInspectTarget(target, options);
+    if (result.transient) {
+      throw new Error(result.error);
+    }
+    return result.row;
+  }
+
+  async function hzieeWaitForTarget(
+    target,
+    signal,
+    { requireChecked = false, timeoutMs = hzieeTimings.targetTimeoutMs } = {},
+  ) {
+    const deadline = Date.now() + timeoutMs;
+    let waiting = false;
+    while (true) {
+      hzieeThrowIfAborted(signal);
+      const result = hzieeInspectTarget(target, { requireChecked });
+      if (!result.transient) return result.row;
+      if (Date.now() >= deadline) {
+        if (result.reason === "loading") {
+          throw new Error(
+            "提交前复核时课程表仍在加载，已停止提交，请核对页面后手动选课",
+          );
+        }
+        if (result.reason === "empty") {
+          throw new Error(
+            "提交前复核时第 " + target.page + " 页表格持续为空，已停止提交",
+          );
+        }
+        throw new Error(
+          "提交前复核时第 " + target.page + " 页表格持续缺少课号 " + target.id,
+        );
+      }
+      if (!waiting) {
+        waiting = true;
+        const detail =
+          result.reason === "loading"
+            ? "提交前复核：课程表正在加载，等待恢复"
+            : "提交前复核：第 " + target.page + " 页表格暂缺目标课号，等待恢复";
+        log(target.label + detail, "info", target.id);
+      }
+      await hzieeSleep(hzieeTimings.tickMs, signal);
+    }
+  }
+
+  function hzieeCaptchaInput() {
+    return hzieeOne('.course-action-bar input[placeholder="验证码"]');
+  }
+
+  function hzieeCaptchaImageSource() {
+    const images = document.querySelectorAll(".course-action-bar img.captcha-image");
+    if (images.length > 1) {
+      throw new Error("页面验证码图片重复");
+    }
+    if (!images.length) return "";
+    return images[0].getAttribute("src") || "";
+  }
+
+  async function hzieeWaitForCaptchaImage(signal) {
+    for (let i = 0; i < hzieeTimings.captchaMaxTicks; i++) {
+      hzieeThrowIfAborted(signal);
+      const images = document.querySelectorAll(
+        ".course-action-bar img.captcha-image",
+      );
+      if (images.length > 1) {
+        throw new Error("页面验证码图片重复");
+      }
+      const image = images[0];
+      const src = image ? image.getAttribute("src") || "" : "";
+      if (hzieeIsSupportedCaptchaDataUrl(src)) {
+        return { image, src };
+      }
+      if (!image && i % 10 === 0) {
+        const placeholders = document.querySelectorAll(
+          ".course-action-bar .captcha-placeholder",
+        );
+        if (placeholders.length === 1 && !placeholders[0].disabled) {
+          placeholders[0].click();
+        }
+      }
+      await hzieeSleep(hzieeTimings.tickMs, signal);
+    }
+    throw new Error("等待验证码图片加载超时，请点击验证码位置刷新后重试");
+  }
+
+  function hzieeFillCaptchaInput(input, code) {
+    const proto =
+      typeof HTMLInputElement !== "undefined" ? HTMLInputElement.prototype : null;
+    const desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+    if (desc && typeof desc.set === "function") {
+      try {
+        desc.set.call(input, code);
+      } catch (e) {
+        input.value = code;
+      }
+    } else {
+      input.value = code;
+    }
+    if (typeof input.dispatchEvent === "function" && typeof Event === "function") {
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+      input.dispatchEvent(new Event("change", { bubbles: true }));
+    }
+  }
+
+  function hzieeSubmitCourse(target) {
+    const row = hzieeVerifyTarget(target);
+    if (!row) {
+      throw new Error("目标教学班已无法选择");
+    }
+    const button = hzieeOne(".course-action-bar button.select-course-button");
+    const captcha = hzieeCaptchaInput();
+    if (
+      !row.radio.checked ||
+      !String(captcha.value || "").trim() ||
+      button.disabled ||
+      (button.textContent || "").trim() !== "选定课程" ||
+      hzieeSubmitted
+    ) {
+      throw new Error("请核对勾选状态、验证码和选定课程按钮");
+    }
+    hzieeSubmitted = true;
+    button.click();
+    return (
+      target.label +
+      "已点击一次“选定课程”。请查看系统提示并到“已选课程”核实结果。"
+    );
+  }
+
+  function hzieeResultMessages() {
+    return Array.from(
+      document.querySelectorAll('.el-message, .el-notification, [role="alert"]'),
+    );
+  }
+
+  function hzieeIsCourseRejection(message) {
+    if (
+      typeof message.closest === "function" &&
+      message.closest(
+        '[hidden], [aria-hidden="true"], .el-message--success, .el-notification--success',
+      )
+    ) {
+      return false;
+    }
+    if (typeof getComputedStyle === "function") {
+      const style = getComputedStyle(message);
+      if (style.display === "none" || style.visibility === "hidden") {
+        return false;
+      }
+    }
+    const content =
+      (typeof message.querySelector === "function" &&
+        message.querySelector(
+          ".el-message__content, .el-notification__content",
+        )) ||
+      message;
+    const reason = (content.textContent || "")
+      .replace(/\s/g, "")
+      .replace(/^(选课失败|未选上)[：:,，！!]?/, "")
+      .replace(/^[该本]?(课程|教学班|班级)/, "")
+      .replace(/[。！!]$/, "");
+    return [
+      "名额不足",
+      "剩余名额不足",
+      "余量不足",
+      "名额已满",
+      "人数已满",
+      "已满员",
+      "已满",
+      "上课时间冲突",
+      "时间冲突",
+    ].includes(reason);
+  }
+
+  async function hzieeWaitForCourseResult(previous, target, signal) {
+    const deadline = Date.now() + hzieeTimings.resultTimeoutMs;
+    let rejection = null;
+    while (Date.now() < deadline) {
+      await hzieeSleep(hzieeTimings.tickMs, signal);
+      hzieeThrowIfAborted(signal);
+      if (Date.now() > deadline) return;
+      const messages = hzieeResultMessages().filter((node) => !previous.has(node));
+      if (messages.length > 1) return;
+      if (messages.length) {
+        if (rejection && rejection !== messages[0]) return;
+        if (hzieeIsCourseRejection(messages[0])) {
+          rejection = messages[0];
+        } else if (
+          !target.independent ||
+          !(
+            typeof messages[0].matches === "function" &&
+            messages[0].matches(".el-message--success, .el-notification--success")
+          )
+        ) {
+          return;
+        }
+      }
+      if (hzieeTableLoading()) continue;
+      hzieeVerifyPage(target);
+      if (target.independent) {
+        const rows = hzieeReadCourses().filter((row) => row.id === target.id);
+        if (rows.length > 1) return;
+        if (rows[0] && rows[0].status === "已选") {
+          return rejection ? undefined : "已选";
+        }
+      }
+      if (rejection) return "已拒选";
+    }
+  }
+
+  async function hzieeTryPreference(target, solveCaptcha, signal) {
+    const row = hzieeVerifyTarget(target);
+    if (!row) return;
+    const state = initCourseState(target.id);
+    state.selecting = true;
+    try {
+      if (!row.radio.checked) {
+        row.radio.click();
+        await hzieeSleep(hzieeTimings.tickMs, signal);
+        const checked = await hzieeWaitForTarget(target, signal);
+        if (!checked) return;
+        if (!checked.radio.checked) {
+          throw new Error("未能勾选目标课程");
+        }
+      }
+      hzieePendingCourse = target;
+      const detail = [target.label, target.category, target.detail]
+        .filter(Boolean)
+        .join("\n");
+      const captcha = hzieeCaptchaInput();
+      let recognizedSrc = "";
+      if (!String(captcha.value || "").trim()) {
+        const hasSolver =
+          typeof solveCaptcha === "function" ||
+          Boolean(String(hzieeConfig.apiKey || "").trim());
+        if (!hasSolver) {
+          if (typeof captcha.focus === "function") captcha.focus();
+          return (
+            "已勾选，尚未提交。请手动填写验证码并在页面选课。\n" + detail
+          );
+        }
+        log("正在加载并识别验证码", "info", target.id);
+        const { src } = await hzieeWaitForCaptchaImage(signal);
+        hzieeVerifyPageContext(target);
+        let code = "";
+        try {
+          const resolver =
+            typeof solveCaptcha === "function"
+              ? () => solveCaptcha(src, signal)
+              : () => hzieeRecognizeCaptcha(src, hzieeConfig, signal);
+          const stopped = new Promise((_, reject) => {
+            if (signal && typeof signal.addEventListener === "function") {
+              signal.addEventListener(
+                "abort",
+                () => reject(signal.reason || new Error("已停止自动操作")),
+                { once: true },
+              );
+            }
+          });
+          code = hzieeParseCaptchaCode(
+            await Promise.race([Promise.resolve().then(resolver), stopped]),
+          );
+        } catch (error) {
+          hzieeThrowIfAborted(signal);
+          if (typeof captcha.focus === "function") captcha.focus();
+          const label = hzieeCaptchaFailureLabel(error && error.reason);
+          const failure = new Error(
+            "识别验证码失败" +
+              (label ? "（" + label + "）" : "") +
+              "，请手动填写验证码并在页面选课",
+          );
+          failure.reason = error && error.reason ? error.reason : "";
+          throw failure;
+        }
+        hzieeThrowIfAborted(signal);
+        if (!code) {
+          if (typeof captcha.focus === "function") captcha.focus();
+          throw new Error(
+            "识别验证码失败（未返回有效验证码），请手动填写验证码并在页面选课",
+          );
+        }
+        const current = await hzieeWaitForCaptchaImage(signal);
+        hzieeVerifyPageContext(target);
+        if (current.src !== src) {
+          throw new Error("验证码图片已更新，请在当前页面手动选课");
+        }
+        if (!String(captcha.value || "").trim()) {
+          hzieeFillCaptchaInput(captcha, code);
+        }
+        if (!String(captcha.value || "").trim()) {
+          throw new Error("未能填入验证码，请手动填写并在页面选课");
+        }
+        recognizedSrc = src;
+      }
+      hzieeThrowIfAborted(signal);
+      const currentRow = await hzieeWaitForTarget(target, signal, {
+        requireChecked: true,
+      });
+      if (!currentRow) return;
+      const liveCaptcha = hzieeCaptchaInput();
+      if (recognizedSrc && hzieeCaptchaImageSource() !== recognizedSrc) {
+        if (typeof liveCaptcha.focus === "function") liveCaptcha.focus();
+        throw new Error("验证码图片已更新，请在当前页面手动选课");
+      }
+      if (!String(liveCaptcha.value || "").trim()) {
+        if (typeof liveCaptcha.focus === "function") liveCaptcha.focus();
+        throw new Error("验证码已清空，请手动填写并在页面选课");
+      }
+      hzieeThrowIfAborted(signal);
+      if (!hzieeVerifyTarget(target, { requireChecked: true })) return;
+      const previous = new Set(hzieeResultMessages());
+      const title = hzieeSubmitCourse(target);
+      const start = target.index + 1;
+      if (!target.independent && start === target.list.length) {
+        return title;
+      }
+      log(target.label + "已点击“选定课程”，等待系统提示", "info", target.id);
+      const outcome = await hzieeWaitForCourseResult(previous, target, signal);
+      if (!outcome) return title;
+      if (target.independent) {
+        log(target.label + " " + outcome, outcome === "已选" ? "success" : "warning", target.id);
+        hzieeSubmitted = false;
+        if (outcome === "已选") {
+          state.success = true;
+          selectedCourses.add(target.id);
+          activeCourses.delete(target.id);
+          return outcome;
+        }
+        return;
+      }
+      log(target.label + "收到明确拒选提示，继续查找后续志愿", "warning", target.id);
+      const rejected =
+        hzieeProgress && hzieeProgress.key === target.key
+          ? hzieeProgress.rejected
+          : [];
+      hzieeProgress = {
+        key: target.key,
+        start,
+        rejected: [...rejected, target.id],
+      };
+      hzieeSubmitted = false;
+    } finally {
+      state.selecting = false;
+    }
+  }
+
+  async function hzieeSelectIndependentCourses(items, solveCaptcha, signal) {
+    if (hzieeSubmitted) {
+      return "当前页面已尝试提交，请核实结果";
+    }
+    for (let i = 0; i < items.length; i++) {
+      const { category, id, name, courses: list } = items[i];
+      hzieeThrowIfAborted(signal);
+      if (!hzieeIsSupportedUrl(location.href) && hzieeDetectAdapterMode() !== "hziee") {
+        throw new Error("请先打开选课页面");
+      }
+      const label = "第 " + (i + 1) + "/" + items.length + " 门";
+      log(label + " · " + category + " · " + name, "info");
+      hzieePendingCourse = null;
+      await hzieeOpenCourseMenu(category, signal);
+      hzieeThrowIfAborted(signal);
+      const context = {
+        url: location.href,
+        term: id.slice(1, id.indexOf(")")),
+        category,
+        list,
+        signal,
+      };
+      await hzieeSelectCategory(category, signal);
+      hzieeThrowIfAborted(signal);
+      let start = 0;
+      while (start < list.length) {
+        hzieeVerifyPage(context);
+        const { match, selected } = await hzieeFindCourse(list, context, start);
+        hzieeThrowIfAborted(signal);
+        if (!match) {
+          if (selected) {
+            selectedCourses.add(selected.id);
+            activeCourses.delete(selected.id);
+          }
+          log(
+            selected ? selected.name + "已选，跳过" : name + "当前不可选，跳过",
+            selected ? "success" : "warning",
+          );
+          break;
+        }
+        const index = list.indexOf(match.id);
+        const target = {
+          ...context,
+          id: match.id,
+          index,
+          independent: true,
+          page: match.page,
+          detail: match.detail,
+          label:
+            list.length > 1
+              ? label + " · " + hzieePreferenceLabel(index)
+              : label,
+        };
+        const result = await hzieeTryPreference(target, solveCaptcha, signal);
+        if (result === "已选") break;
+        if (result) return result;
+        start = index + 1;
+        hzieePendingCourse = null;
+      }
+    }
+    return "已核对 " + items.length + " 门课程，请查看日志和已选课程";
+  }
+
+  async function hzieeRunSelection(config, solveCaptcha, signal) {
+    const { category, courses: list } = hzieeReadCourseConfig(config);
+    const url = location.href;
+    const key = JSON.stringify([url, category, list]);
+    const progress = hzieeProgress && hzieeProgress.key === key ? hzieeProgress : null;
+    if (!list.length) {
+      return "清单为空，请添加完整选课课号或导入 HZIEE 清单";
+    }
+    if (hzieeSubmitted) {
+      return "当前页面已尝试提交，请核实结果。若未选上，请先重置待核实状态或在当前页面手动选课。";
+    }
+    const term = list[0].slice(1, list[0].indexOf(")"));
+    if (!(hzieeOne(".course-action-bar").textContent || "").includes(term)) {
+      throw new Error("清单学期与页面不符");
+    }
+    const context = { url, term, category, key, list };
+    log((category || "当前类别") + "，查找 " + list.length + " 个志愿", "info");
+    await hzieeSelectCategory(category, signal);
+    let start = progress ? progress.start : 0;
+    while (start < list.length) {
+      hzieeThrowIfAborted(signal);
+      hzieeVerifyPage(context);
+      const { match, selected } = await hzieeFindCourse(
+        list,
+        { ...context, signal },
+        start,
+      );
+      hzieeThrowIfAborted(signal);
+      if (selected) {
+        selectedCourses.add(selected.id);
+        activeCourses.delete(selected.id);
+        return "已选 " + selected.id + "，停止顺延";
+      }
+      if (!match) {
+        return "剩余志愿没有余量充足且可选的教学班";
+      }
+      const index = list.indexOf(match.id);
+      const label = hzieePreferenceLabel(index);
+      if (index > start) {
+        log("跳过 " + (index - start) + " 个不可选志愿", "info");
+      }
+      log(label + "，" + match.id, "info", match.id);
+      let target = hzieePendingCourse;
+      if (
+        !target ||
+        target.key !== key ||
+        target.id !== match.id ||
+        target.page !== match.page ||
+        target.detail !== match.detail
+      ) {
+        target = {
+          ...context,
+          index,
+          label,
+          id: match.id,
+          detail: match.detail,
+          page: match.page,
+        };
+      }
+      const result = await hzieeTryPreference(target, solveCaptcha, signal);
+      if (result) return result;
+      start = index + 1;
+      hzieePendingCourse = null;
+    }
+    return "剩余志愿均无法选择，请手动核实";
+  }
+
+  function hzieeStopInternal(reasonMessage) {
+    if (hzieeAbortController) {
+      try {
+        hzieeAbortController.abort(
+          new Error(reasonMessage || "已停止自动操作，请在当前页面手动选课"),
+        );
+      } catch (e) {}
+      hzieeAbortController = null;
+    }
+    hzieeRunning = false;
+  }
+
+  function hzieeIsConfigObject(value) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    return (
+      Object.prototype.hasOwnProperty.call(value, "items") ||
+      (Object.prototype.hasOwnProperty.call(value, "courses") &&
+        Object.prototype.hasOwnProperty.call(value, "category"))
+    );
+  }
+
+  function hzieeBuildConfigFromQueue(coursesList) {
+    const sourceList = Array.isArray(coursesList) ? coursesList : TARGET_COURSES;
+    const sorted = sourceList
+      .map((entry, idx) => {
+        if (typeof entry === "string") {
+          return { code: entry.trim(), priority: 999, idx };
+        }
+        return {
+          code: entry && typeof entry.code === "string" ? entry.code.trim() : "",
+          priority:
+            entry && typeof entry.priority === "number" && Number.isFinite(entry.priority)
+              ? entry.priority
+              : 999,
+          idx,
+        };
+      })
+      .filter((entry) => entry.code)
+      .sort((a, b) => a.priority - b.priority || a.idx - b.idx);
+    const ids = sorted.map((entry) => entry.code);
+    if (hzieeSelectedCategory) {
+      return { category: hzieeSelectedCategory, courses: ids };
+    }
+    return ids;
+  }
+
+  function hzieeCollectCourseIds(config) {
+    try {
+      const items = hzieeReadCourseItems(config);
+      if (items) return items.flatMap((group) => group.courses);
+      const parsed = hzieeReadCourseConfig(config);
+      return parsed.courses;
+    } catch (e) {
+      return [];
+    }
+  }
+
+  async function hzieeRun(customConfig = null, options = {}) {
+    if (!isCurrentInstanceActive()) {
+      return { ok: false, status: "inactive", message: "旧实例已失效" };
+    }
+    if (isRunning || hzieeRunning) {
+      log("抢课脚本已在运行中！", "warning");
+      return { ok: false, status: "running", message: "抢课脚本已在运行中" };
+    }
+
+    const effectiveConfig =
+      customConfig !== null && customConfig !== undefined
+        ? customConfig
+        : hzieeCourseConfig !== null
+          ? hzieeCourseConfig
+          : hzieeBuildConfigFromQueue(TARGET_COURSES);
+
+    const solveCaptcha =
+      options && typeof options.solveCaptcha === "function"
+        ? options.solveCaptcha
+        : hzieeConfig.solveCaptcha;
+
+    const controller =
+      typeof AbortController === "function"
+        ? new AbortController()
+        : {
+            signal: {
+              aborted: false,
+              reason: null,
+              addEventListener() {},
+              removeEventListener() {},
+              throwIfAborted() {
+                if (this.aborted) throw this.reason || new Error("已停止自动操作");
+              },
+            },
+            abort(reason) {
+              this.signal.aborted = true;
+              this.signal.reason = reason;
+            },
+          };
+
+    hzieeAbortController = controller;
+    hzieeRunning = true;
+    isRunning = true;
+    attemptCount += 1;
+
+    const ids = hzieeCollectCourseIds(effectiveConfig);
+    courseStates.clear();
+    activeCourses.clear();
+    for (const id of ids) {
+      activeCourses.add(id);
+      initCourseState(id);
+    }
+    if (typeof updateStatusDisplay === "function") {
+      updateStatusDisplay();
+    }
+
+    const { signal } = controller;
+    const stopOnUserTakeover = (event) => {
+      const uiRoot = typeof getActivePanelRoot === "function" ? getActivePanelRoot() : null;
+      if (event && uiRoot && isNodeInsideUI(uiRoot, event.target)) {
+        return;
+      }
+      controller.abort(new Error("已停止自动操作，请在当前页面手动选课"));
+    };
+    const onCaptchaInput = (event) => {
+      const uiRoot = typeof getActivePanelRoot === "function" ? getActivePanelRoot() : null;
+      if (event && uiRoot && isNodeInsideUI(uiRoot, event.target)) return;
+      if (
+        event &&
+        event.isTrusted &&
+        event.target &&
+        typeof event.target.matches === "function" &&
+        event.target.matches('.course-action-bar input[placeholder="验证码"]')
+      ) {
+        stopOnUserTakeover(event);
+      }
+    };
+    const onSelectButtonClick = (event) => {
+      const uiRoot = typeof getActivePanelRoot === "function" ? getActivePanelRoot() : null;
+      if (event && uiRoot && isNodeInsideUI(uiRoot, event.target)) return;
+      if (
+        !hzieeSubmitted &&
+        event &&
+        event.target &&
+        typeof event.target.closest === "function" &&
+        event.target.closest(".select-course-button")
+      ) {
+        stopOnUserTakeover(event);
+      }
+    };
+
+    const canListen =
+      typeof window !== "undefined" &&
+      typeof window.addEventListener === "function" &&
+      typeof window.removeEventListener === "function";
+    if (canListen) {
+      window.addEventListener("pointerdown", stopOnUserTakeover, { capture: true });
+      window.addEventListener("keydown", stopOnUserTakeover, { capture: true });
+      window.addEventListener("input", onCaptchaInput, { capture: true });
+      window.addEventListener("click", onSelectButtonClick, { capture: true });
+    }
+
+    log("🚀 开始 HZIEE 选课核对", "success");
+
+    try {
+      const items = hzieeReadCourseItems(effectiveConfig);
+      const message = items
+        ? await hzieeSelectIndependentCourses(items, solveCaptcha, signal)
+        : await hzieeRunSelection(effectiveConfig, solveCaptcha, signal);
+      log(
+        message.split("\n")[0],
+        hzieeSubmitted ? "warning" : "success",
+      );
+      return {
+        ok: true,
+        status: hzieeSubmitted ? "verify" : "done",
+        message,
+        submitted: hzieeSubmitted,
+      };
+    } catch (error) {
+      const msg =
+        (error && error.message ? error.message : String(error)) +
+        (hzieeSubmitted ? "。请核实已提交的选课结果。" : "");
+      log(msg, "warning");
+      return {
+        ok: false,
+        status: hzieeSubmitted ? "verify" : "stopped",
+        message: msg,
+        submitted: hzieeSubmitted,
+        reason: error && error.reason ? error.reason : "",
+      };
+    } finally {
+      if (canListen) {
+        window.removeEventListener("pointerdown", stopOnUserTakeover, { capture: true });
+        window.removeEventListener("keydown", stopOnUserTakeover, { capture: true });
+        window.removeEventListener("input", onCaptchaInput, { capture: true });
+        window.removeEventListener("click", onSelectButtonClick, { capture: true });
+      }
+      if (hzieeAbortController === controller) {
+        hzieeAbortController = null;
+      }
+      hzieeRunning = false;
+      isRunning = false;
+      if (typeof syncHzieePanelState === "function") {
+        syncHzieePanelState();
+      }
+      if (typeof updateStatusDisplay === "function") {
+        updateStatusDisplay();
+      }
+    }
+  }
+
+  function hzieeStartFromGrab(customCourses = null) {
+    let resolvedConfig = null;
+    if (hzieeIsConfigObject(customCourses)) {
+      resolvedConfig = customCourses;
+    } else if (Array.isArray(customCourses) && customCourses.length > 0) {
+      resolvedConfig = hzieeBuildConfigFromQueue(customCourses);
+    } else if (hzieeCourseConfig !== null) {
+      resolvedConfig = hzieeCourseConfig;
+    } else if (TARGET_COURSES.length > 0) {
+      resolvedConfig = hzieeBuildConfigFromQueue(TARGET_COURSES);
+    } else {
+      log("❌ 请先添加 HZIEE 完整课号或导入 HZIEE 清单", "error");
+      alert("请先添加 HZIEE 完整选课课号，或在「HZIEE 适配」区导入清单！");
+      return false;
+    }
+    hzieeLastRunPromise = hzieeRun(resolvedConfig);
+    return hzieeLastRunPromise;
+  }
+
+  const hzieeApi = {
+    detectMode: hzieeDetectAdapterMode,
+    getMode: hzieeGetEffectiveMode,
+    getModeOverride: () => hzieeModeOverride,
+    setMode: hzieeSetMode,
+    setCategory: (category) => {
+      const value = String(category || "").trim();
+      if (value && !HZIEE_ALL_CATEGORIES.includes(value)) {
+        log("⚠️ 无效的 HZIEE 选课类别: " + value, "warning");
+        return false;
+      }
+      hzieeSelectedCategory = value;
+      if (typeof syncHzieePanelState === "function") syncHzieePanelState();
+      return true;
+    },
+    getCategory: () => hzieeSelectedCategory,
+    setConfig: (patch = {}) => {
+      if (!patch || typeof patch !== "object") return false;
+      if (typeof patch.apiKey === "string") hzieeConfig.apiKey = patch.apiKey.trim();
+      if (typeof patch.model === "string" && patch.model.trim()) {
+        hzieeConfig.model = patch.model.trim();
+      }
+      if (typeof patch.endpoint === "string" && patch.endpoint.trim()) {
+        hzieeConfig.endpoint = patch.endpoint.trim();
+      }
+      if ("solveCaptcha" in patch) {
+        hzieeConfig.solveCaptcha =
+          typeof patch.solveCaptcha === "function" ? patch.solveCaptcha : null;
+      }
+      if (typeof syncHzieePanelState === "function") syncHzieePanelState();
+      return true;
+    },
+    getConfig: () => ({
+      hasApiKey: Boolean(hzieeConfig.apiKey),
+      model: hzieeConfig.model,
+      endpoint: hzieeConfig.endpoint,
+      hasCustomSolver: typeof hzieeConfig.solveCaptcha === "function",
+    }),
+    setCourseConfig: (config) => {
+      if (config === null || config === undefined || config === "") {
+        hzieeCourseConfig = null;
+        if (typeof syncHzieePanelState === "function") syncHzieePanelState();
+        return true;
+      }
+      const parsed = typeof config === "string" ? JSON.parse(config) : config;
+      const items = hzieeReadCourseItems(parsed);
+      if (!items) {
+        hzieeReadCourseConfig(parsed);
+      }
+      hzieeCourseConfig = parsed;
+      if (typeof syncHzieePanelState === "function") syncHzieePanelState();
+      return true;
+    },
+    getCourseConfig: () => hzieeCourseConfig,
+    run: (config = null, options = {}) => hzieeRun(config, options),
+    stop: () => stopGrabbing(),
+    resetSubmitted: () => {
+      hzieeSubmitted = false;
+      hzieePendingCourse = null;
+      hzieeProgress = null;
+      log("已重置 HZIEE 待核实状态", "info");
+      if (typeof syncHzieePanelState === "function") syncHzieePanelState();
+      return true;
+    },
+    getState: () => ({
+      mode: hzieeGetEffectiveMode(),
+      modeOverride: hzieeModeOverride,
+      running: hzieeRunning,
+      submitted: hzieeSubmitted,
+      category: hzieeSelectedCategory,
+      hasCourseConfig: hzieeCourseConfig !== null,
+      expectedUrl: hzieeExpectedUrl,
+    }),
+    setTimings: (patch = {}) => {
+      if (!patch || typeof patch !== "object") return false;
+      Object.assign(hzieeTimings, patch);
+      return true;
+    },
+    helpers: {
+      parseCaptchaCode: hzieeParseCaptchaCode,
+      readDeepSeekContent: hzieeReadDeepSeekContent,
+      buildDeepSeekPayload: hzieeBuildDeepSeekPayload,
+      isSupportedCaptchaDataUrl: hzieeIsSupportedCaptchaDataUrl,
+      captchaFailureLabel: hzieeCaptchaFailureLabel,
+      upscaleCaptchaDataUrl: hzieeUpscaleCaptchaDataUrl,
+      recognizeCaptcha: hzieeRecognizeCaptcha,
+      checkList: hzieeCheckList,
+      readCourseConfig: hzieeReadCourseConfig,
+      readCourseItems: hzieeReadCourseItems,
+      categoryRoute: hzieeCategoryRoute,
+      isCourseRejection: hzieeIsCourseRejection,
+      isSupportedUrl: hzieeIsSupportedUrl,
+    },
+  };
 
   // 获取状态
   function getStatus() {
@@ -2201,6 +3952,9 @@
     cancelSchedule: () => {
       cancelScheduledStart();
     },
+
+    // HZIEE 选课适配引擎接口
+    hziee: hzieeApi,
 
     // 配置管理
     config: {
@@ -2989,6 +4743,8 @@ line-height: 1.45;
                 box-sizing: border-box;
             }
 #courseGrabberUI input,
+#courseGrabberUI select,
+#courseGrabberUI textarea,
 #courseGrabberUI button,
 #courseGrabberUI summary {
 font-family: inherit;
@@ -3443,6 +5199,8 @@ flex-shrink: 0;
             }
             #courseGrabberUI button:focus-visible,
 #courseGrabberUI input:focus-visible,
+#courseGrabberUI select:focus-visible,
+#courseGrabberUI textarea:focus-visible,
 #courseGrabberUI summary:focus-visible {
                 outline: 2px solid var(--cg-focus);
                 outline-offset: 2px;
@@ -3567,6 +5325,56 @@ ui._cgInstanceId = currentInstanceId;
 <span class="cg-badge" id="cg-course-count-badge">0 门</span>
                     </div>
                     <div class="cg-course-list" id="cg-course-list"></div>
+                </div>
+                <!-- HZIEE 适配配置（可选折叠，不影响正方首屏） -->
+                <div class="cg-section">
+<details class="cg-advanced-details" id="cg-hziee-section">
+<summary class="cg-advanced-summary">
+<span>🏫 HZIEE 选课与验证码配置</span>
+<span class="cg-badge" id="cg-hziee-mode-badge">正方模式</span>
+</summary>
+<div class="cg-advanced-body">
+<div class="cg-form-grid">
+<div class="cg-field">
+<span class="cg-field-label">适配模式</span>
+<select class="cg-input cg-filter-input" id="cg-hziee-mode">
+<option value="auto">自动检测</option>
+<option value="zhengfang">正方教务</option>
+<option value="hziee">HZIEE (Element UI)</option>
+</select>
+</div>
+<div class="cg-field">
+<span class="cg-field-label">选课类别</span>
+<select class="cg-input cg-filter-input" id="cg-hziee-category">
+<option value="">当前页</option>
+<option value="本专业选课">本专业选课</option>
+<option value="体育课选课">体育课选课</option>
+<option value="校公选课">校公选课</option>
+<option value="英语选修课">英语选修课</option>
+<option value="创新创业教育实践课程">创新创业教育实践课程</option>
+</select>
+</div>
+</div>
+<div class="cg-field">
+<span class="cg-field-label">DeepSeek API Key（仅存当前页内存，留空则手填验证码）</span>
+<input type="password" class="cg-input cg-filter-input" id="cg-hziee-apikey" placeholder="sk-...（不会写入日志或本地存储）" autocomplete="off">
+</div>
+<div class="cg-field">
+<span class="cg-field-label">识别模型（默认 deepseek-flash）</span>
+<input type="text" class="cg-input cg-filter-input" id="cg-hziee-model" value="deepseek-flash" placeholder="deepseek-flash">
+</div>
+<div class="cg-field">
+<span class="cg-field-label">导入多门课/志愿 JSON（支持 items 或 category+courses）</span>
+<textarea class="cg-input cg-filter-input" id="cg-hziee-json" rows="3" placeholder='例: {"category":"校公选课","courses":["(2026-2027-2)-A0000001-00001-1"]}'></textarea>
+</div>
+<div class="cg-btn-group">
+<button class="cg-btn cg-btn-secondary cg-btn-small" id="cg-hziee-apply-json" style="flex: 1;">📥 应用清单</button>
+<button class="cg-btn cg-btn-secondary cg-btn-small" id="cg-hziee-clear-json" style="flex: 1;">🧹 清空清单</button>
+<button class="cg-btn cg-btn-secondary cg-btn-small" id="cg-hziee-reset-submit" style="flex: 1;">🔓 重置待核实</button>
+</div>
+<div class="cg-help-text" id="cg-hziee-summary">未导入 JSON 清单（启动时按上方队列课号匹配）</div>
+</div>
+</details>
                 </div>
                 <!-- 定时开抢 -->
                 <div class="cg-section">
@@ -3799,11 +5607,58 @@ if (isNaN(scheduleTime.getTime()) || scheduleTime <= now) {
       alert("开抢时间必须大于当前时间！");
       return;
     }
-    if (TARGET_COURSES.length === 0) {
+    if (
+      TARGET_COURSES.length === 0 &&
+      !(hzieeGetEffectiveMode() === "hziee" && hzieeCourseConfig !== null)
+    ) {
       alert("请先添加至少一门课程！");
       return;
     }
     setScheduledStart(scheduleTime);
+  }
+  function syncHzieePanelState() {
+    const mode = hzieeGetEffectiveMode();
+    const badge = getPanelEl("cg-hziee-mode-badge");
+    if (badge) {
+      badge.textContent =
+        mode === "hziee"
+          ? hzieeSubmitted
+            ? "HZIEE · 待核实"
+            : "HZIEE 模式"
+          : "正方模式";
+      badge.className =
+        mode === "hziee"
+          ? hzieeSubmitted
+            ? "cg-badge cg-badge-warning"
+            : "cg-badge cg-badge-running"
+          : "cg-badge";
+    }
+    const modeSel = getPanelEl("cg-hziee-mode");
+    if (modeSel && modeSel.value !== hzieeModeOverride) {
+      modeSel.value = hzieeModeOverride;
+    }
+    const catSel = getPanelEl("cg-hziee-category");
+    if (catSel && catSel.value !== hzieeSelectedCategory) {
+      catSel.value = hzieeSelectedCategory;
+    }
+    const modelInput = getPanelEl("cg-hziee-model");
+    if (modelInput && modelInput.value !== hzieeConfig.model) {
+      modelInput.value = hzieeConfig.model;
+    }
+    const summaryEl = getPanelEl("cg-hziee-summary");
+    if (summaryEl) {
+      if (hzieeCourseConfig !== null) {
+        const items = hzieeReadCourseItems(hzieeCourseConfig);
+        if (items) {
+          summaryEl.textContent = `已导入多门课清单：共 ${items.length} 门课程${hzieeConfig.apiKey ? " · 已配置识别密钥" : " · 手填验证码"}`;
+        } else {
+          const cfg = hzieeReadCourseConfig(hzieeCourseConfig);
+          summaryEl.textContent = `已导入志愿清单：${cfg.category || "当前页"}（${cfg.courses.length} 个志愿）${hzieeConfig.apiKey ? " · 已配置识别密钥" : " · 手填验证码"}`;
+        }
+      } else {
+        summaryEl.textContent = `未导入 JSON 清单（启动时按上方队列课号匹配${hzieeConfig.apiKey ? " · 已配置识别密钥" : " · 手填验证码"}）`;
+      }
+    }
   }
   // 绑定UI事件
   function bindUIEvents() {
@@ -4002,7 +5857,10 @@ const remainSec = Math.max(1, Math.ceil(cooldownRemainMs / 1000));
           updateStatusDisplay();
           return;
         }
-        if (TARGET_COURSES.length === 0) {
+        if (
+          TARGET_COURSES.length === 0 &&
+          !(hzieeGetEffectiveMode() === "hziee" && hzieeCourseConfig !== null)
+        ) {
           alert("请先添加至少一门课程！");
           return;
         }
@@ -4010,6 +5868,74 @@ const remainSec = Math.max(1, Math.ceil(cooldownRemainMs / 1000));
         updateStatusDisplay();
       };
     }
+    // HZIEE 适配控件绑定
+    const hzieeModeEl = getPanelEl("cg-hziee-mode");
+    if (hzieeModeEl) {
+      hzieeModeEl.onchange = () => {
+        hzieeSetMode(hzieeModeEl.value);
+        updateStatusDisplay();
+      };
+    }
+    const hzieeCatEl = getPanelEl("cg-hziee-category");
+    if (hzieeCatEl) {
+      hzieeCatEl.onchange = () => {
+        hzieeApi.setCategory(hzieeCatEl.value);
+      };
+    }
+    const hzieeKeyEl = getPanelEl("cg-hziee-apikey");
+    if (hzieeKeyEl) {
+      hzieeKeyEl.oninput = () => {
+        hzieeConfig.apiKey = String(hzieeKeyEl.value || "").trim();
+        syncHzieePanelState();
+      };
+    }
+    const hzieeModelEl = getPanelEl("cg-hziee-model");
+    if (hzieeModelEl) {
+      hzieeModelEl.oninput = () => {
+        const val = String(hzieeModelEl.value || "").trim();
+        hzieeConfig.model = val || "deepseek-flash";
+      };
+    }
+    const hzieeApplyJsonBtn = getPanelEl("cg-hziee-apply-json");
+    if (hzieeApplyJsonBtn) {
+      hzieeApplyJsonBtn.onclick = () => {
+        const jsonEl = getPanelEl("cg-hziee-json");
+        const raw = jsonEl ? String(jsonEl.value || "").trim() : "";
+        if (!raw) {
+          addUILog("warning", "请先粘贴 HZIEE 课程清单 JSON", true);
+          return;
+        }
+        try {
+          hzieeApi.setCourseConfig(raw);
+          addUILog("success", "已加载 HZIEE 课程清单", true);
+          updateStatusDisplay();
+        } catch (error) {
+          addUILog(
+            "error",
+            "HZIEE 清单校验失败：" + (error && error.message ? error.message : error),
+            true,
+          );
+        }
+      };
+    }
+    const hzieeClearJsonBtn = getPanelEl("cg-hziee-clear-json");
+    if (hzieeClearJsonBtn) {
+      hzieeClearJsonBtn.onclick = () => {
+        hzieeApi.setCourseConfig(null);
+        const jsonEl = getPanelEl("cg-hziee-json");
+        if (jsonEl) jsonEl.value = "";
+        addUILog("info", "已清空导入的 HZIEE 清单", true);
+        updateStatusDisplay();
+      };
+    }
+    const hzieeResetSubmitBtn = getPanelEl("cg-hziee-reset-submit");
+    if (hzieeResetSubmitBtn) {
+      hzieeResetSubmitBtn.onclick = () => {
+        hzieeApi.resetSubmitted();
+        updateStatusDisplay();
+      };
+    }
+    syncHzieePanelState();
     // 停止抢课
 const stopBtn = getPanelEl("cg-stop-btn");
 if (stopBtn) {
@@ -4634,6 +6560,7 @@ minDot.className = isRunning
 : "cg-status-dot cg-status-dot-idle";
     }
 const hasUnsavedEdit = editingCourseIndex !== null;
+syncHzieePanelState();
 const startBtn = getPanelEl("cg-start-btn");
 if (startBtn)
 startBtn.disabled = Boolean(locked || hasUnsavedEdit);
@@ -5148,6 +7075,15 @@ const remainSec = Math.max(1, Math.ceil(cooldownRemainMs / 1000));
               return false;
             }
             if (!isRunning) {
+if (
+hzieeGetEffectiveMode() === "hziee" &&
+(hzieeIsConfigObject(customCourses) ||
+(customCourses == null &&
+TARGET_COURSES.length === 0 &&
+hzieeCourseConfig !== null))
+) {
+return rawStart.call(this, customCourses);
+}
 if (customCourses !== null && customCourses !== undefined) {
 if (!Array.isArray(customCourses)) {
 log("⚠️ 课程列表参数必须为数组", "warning");
@@ -5630,15 +7566,20 @@ targetTime <= new Date()
 log("⚠️ 开抢时间必须大于当前时间！", "warning");
       return false;
     }
-if (!Array.isArray(TARGET_COURSES) || TARGET_COURSES.length === 0) {
+if (
+(!Array.isArray(TARGET_COURSES) || TARGET_COURSES.length === 0) &&
+!(hzieeGetEffectiveMode() === "hziee" && hzieeCourseConfig !== null)
+) {
 log("⚠️ 请先添加至少一门目标课程后再设定定时开抢！", "warning");
       return false;
     }
+if (Array.isArray(TARGET_COURSES) && TARGET_COURSES.length > 0) {
 const normalizedTarget = validateAndNormalizeCourses(TARGET_COURSES);
 if (!normalizedTarget) {
       return false;
     }
 applyNormalizedEntriesInPlace(TARGET_COURSES, normalizedTarget);
+}
     if (schedulerIntervalId) {
       clearInterval(schedulerIntervalId);
 schedulerIntervalId = null;

@@ -51,9 +51,12 @@ https://www.douyin.com/video/7651581603861720441
 ## ✨ 主要特性
 
 ### 🚀 核心功能
-- **多课程并发抢课** - 同时监控和抢多门课程
-- **优先级控制** - 为不同课程设置优先级（数字越小优先级越高）
-- **智能教学班识别** - 自动识别同一课程的多个教学班
+- **正方 + HZIEE 双模式自动适配** - 自动识别正方教务系统（Bootstrap/jQuery）与 HZIEE 选课系统（Vue/Element UI），也可在控制台手动切换
+- **多课程并发抢课** - 同时监控和抢多门课程（正方模式），或按清单顺序跨页逐门处理（HZIEE 模式）
+- **优先级控制与志愿顺延** - 正方模式按优先级排序；HZIEE 模式支持单类别最多 3 个志愿顺延，以及多门课 `items` + `alternatives` 顺序处理
+- **智能教学班识别** - 自动识别同一课程的多个教学班；HZIEE 模式支持跨页翻页扫描、站内菜单切换与公选课标签切换
+- **验证码自动识别与安全容错（HZIEE 模式）** - 支持手填优先，或按需在当前页内存配置 DeepSeek API Key 自动识别 4 位图片验证码（20s 超时、最多 3 次尝试、重试 3 倍最近邻放大、日志零密钥泄露）
+- **提交前暂缺复核与人工接管（HZIEE 模式）** - 区分表格短暂加载/暂缺等待恢复与持续缺失，单次提交防重复，面板外操作随时人工接管
 - **时间冲突处理** - 时间冲突时自动尝试其他教学班
 - **独立状态跟踪** - 每门课程独立跟踪选课状态
 
@@ -351,6 +354,56 @@ Auto_courseGrabber/
 | **4. 选课、换课退选与弹窗确认** | `selectTeachingClass` / `findSelectedCourseRows` / `dropCourse` / `checkTimeConflictWarning` | 定位行内“选课”按钮、右侧 `.outer_xkxx_list` / `[id^="right_"]` 内的“退选”按钮，以及 `.modal` / `.bootbox` 确认弹窗与时间冲突提示文本 |
 | **5. 列表刷新与瀑布流分页** | `refreshCourseList` | 默认触发搜索/查询按钮或 `jQuery("#searchBox").trigger("searchResult")`；若本校采用瀑布流分页，可在此自定义加载与刷新策略 |
 
+### HZIEE（Element UI）选课适配用法
+
+脚本会自动识别 `/selection/student/course-selection/(pe|public|major)` 页面（或包含 `.course-action-bar` 与 `table.el-table__body` 的页面）并切换至 **HZIEE 模式**，也可在控制台折叠面板「🏫 HZIEE 选课与验证码配置」或命令行中手动切换：
+
+```javascript
+// 1. 可选：显式切换适配模式（'auto' | 'zhengfang' | 'hziee'）
+grab.hziee.setMode("hziee");
+
+// 2. 可选：仅在当前页内存配置 DeepSeek 验证码识别（留空则走手填验证码流程）
+grab.hziee.setConfig({
+  apiKey: "", // 运行时填写，切勿提交到仓库
+  model: "deepseek-flash",
+});
+
+// 3. 导入脱敏示例清单（支持单类别最多 3 志愿，或 items 多门课）
+grab.hziee.setCourseConfig({
+  category: "校公选课",
+  courses: [
+    "(2026-2027-2)-A0000001-00001-1",
+    "(2026-2027-2)-A0000001-00001-2",
+  ],
+});
+
+// 或多门课顺序清单（支持同类别备选 alternatives）
+grab.hziee.setCourseConfig({
+  items: [
+    {
+      name: "示例体育课A",
+      category: "体育课选课",
+      id: "(2026-2027-2)-P0000001-00001-1",
+      alternatives: [
+        { name: "示例体育课B", id: "(2026-2027-2)-P0000002-00001-2" },
+      ],
+    },
+    {
+      name: "示例公选课",
+      category: "校公选课",
+      id: "(2026-2027-2)-R0000001-00001-1",
+    },
+  ],
+});
+
+// 4. 立即启动或结合定时开抢启动
+grab.start();
+// 提交结果不明时系统会锁定防止重复提交，核实「已选课程」后可重置：
+grab.hziee.resetSubmitted();
+```
+
+> 安全说明：API Key 仅保存在当前页面内存，不会写入代码、本地存储或面板日志；页面外点击、按键或手填验证码会立即触发人工接管并停止后续自动操作。
+
 ### 本地自测与验证
 
 无需安装任何第三方 npm 依赖（要求 Node.js 18+），修改代码后可直接运行内置测试套件验证：
@@ -359,8 +412,8 @@ Auto_courseGrabber/
 # 1. JavaScript 语法静态检查
 node --check courseGrabber.js
 
-# 2. 运行退选逻辑单测与 UI 控制台回归测试
-node --test tests/courseGrabber-selected-courses.test.mjs tests/ui-control-panel-contract.test.cjs
+# 2. 运行正方退选单测、UI 控制台回归测试与 HZIEE 适配单测
+node --test tests/courseGrabber-selected-courses.test.mjs tests/ui-control-panel-contract.test.cjs tests/hziee-adapter.test.mjs
 ```
 
 如需在浏览器中离线预览与调试控制面板界面，直接用浏览器打开 `tests/ui-control-panel-fixture.html` 即可（也可参考 `.github/ISSUE_TEMPLATE/compatibility-report.md` 在自己的 Fork 仓库记录本校实测兼容性）。
