@@ -1108,7 +1108,7 @@ test("油猴环境：优先使用 GM_xmlhttpRequest 调用 DeepSeek 并镜像全
   assert.equal(gmCalls[0].headers.Authorization, "Bearer sk-gm-test-key");
 });
 
-test("courseGrabber.user.js 包含一键安装所需的油猴元数据与目标网址", () => {
+test("courseGrabber.user.js 包含一键安装所需的油猴元数据与完整内联源码", () => {
   const userJs = readFileSync(new URL("../courseGrabber.user.js", import.meta.url), "utf8");
   assert.match(userJs, /==UserScript==/);
   assert.match(userJs, /@match\s+http:\/\/124\.160\.107\.92:1004\/selection\/\*/);
@@ -1116,5 +1116,6 @@ test("courseGrabber.user.js 包含一键安装所需的油猴元数据与目标�
   assert.match(userJs, /@grant\s+GM_xmlhttpRequest/);
   assert.match(userJs, /@grant\s+unsafeWindow/);
   assert.match(userJs, /@connect\s+api\.deepseek\.com/);
-  assert.match(userJs, /@require\s+https:\/\/raw\.githubusercontent\.com\/OyamaMeek\/Auto_courseGrabber\/master\/courseGrabber\.js/);
+  assert.doesNotMatch(userJs, /@require\b/);
+  assert.equal(userJs.endsWith(source), true);
 });
